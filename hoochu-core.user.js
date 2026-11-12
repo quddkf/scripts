@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.20
+// @version      0.17.30.21
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -5100,7 +5100,24 @@ USER 캐릭터의 다음 항목은 직접 RP, USER의 명시적 서술 또는 �
     let text = normalizeLineBreaks(String(value || '')).trim();
     const fenced = text.match(/^```(?:text|txt|markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i);
     if (fenced) text = fenced[1].trim();
-    return text;
+    return comboNormalizeDateHeadings(text);
+  }
+  // 후추코어: AI가 날짜 제목을 ## 2026-09-16 · 키워드, **[09.16 | 키워드]**, [[9월 16일 - 키워드]]처럼 써도
+  // 매니저 형식 [2026년 9월 16일 - 키워드] / [9월 16일 - 키워드]로 맞춥니다. 제목 표시(#·**·대괄호)가 있는 줄만 바꿉니다.
+  function comboNormalizeDateHeadings(text) {
+    const DATE = String.raw`(?:(\d{4})\s*[-./년]\s*)?(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?`;
+    const re = new RegExp(String.raw`^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*(\[{0,2})[ \t]*${DATE}[ \t]*(?:[-–—|｜:·][ \t]*)?([^\]\n]*?)[ \t]*\]{0,2}[ \t]*(?:\*\*)?[ \t]*$`);
+    return String(text || '').split('\n').map(line => {
+      if (/^[ \t]*\[(?:\d{1,6}년[ \t]*)?\d{1,2}월[ \t]*\d{1,2}일/.test(line) && !/^[ \t]*\[\[/.test(line)) return line; // 이미 맞는 형식
+      if (!/^[ \t]*(?:#|\*\*|\[)/.test(line)) return line;
+      const m = line.match(re);
+      if (!m) return line;
+      const [, , year, month, day, rest] = m;
+      const mo = Number(month), da = Number(day);
+      if (!(mo >= 1 && mo <= 12 && da >= 1 && da <= 31)) return line;
+      const label = String(rest || '').replace(/\*\*/g, '').replace(/^\s*[-–—|｜:·]\s*/, '').trim();
+      return `[${year ? `${Number(year)}년 ` : ''}${mo}월 ${da}일${label ? ` - ${label}` : ''}]`;
+    }).join('\n');
   }
 
   function isIncompleteAiSourceMessage(message) {
@@ -10494,8 +10511,14 @@ ${dialogueText}`;
 
   function normalizeStoryTimelineJsonDate(value, fieldName, index) {
     if (value == null || String(value).trim().toUpperCase() === 'UNKNOWN') return '';
-    const normalized = normalizeStoryDate(value);
-    if (!normalized) throw new Error(`${index + 1}번째 카드의 ${fieldName} 날짜 형식이 올바르지 않습니다.`);
+    let normalized = normalizeStoryDate(value);
+    if (!normalized) {
+      // 후추코어: 2026년 9월 16일·2026-09-16T12:00·'2026.9.16 오후' 같은 표기도 읽고, 끝내 못 읽으면 날짜 미상으로 둡니다.
+      const raw = String(value || '').trim();
+      const m = raw.match(/(\d{1,6})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})/);
+      if (m) normalized = normalizeStoryDate(`${m[1]}-${m[2]}-${m[3]}`);
+      if (!normalized) { console.warn(`[후추코어] ${index + 1}번째 카드 ${fieldName} 날짜를 읽지 못해 미상으로 둡니다:`, raw); return ''; }
+    }
     return normalized;
   }
 
