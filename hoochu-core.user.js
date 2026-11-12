@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.21
+// @version      0.17.30.22
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -5105,21 +5105,26 @@ USER 캐릭터의 다음 항목은 직접 RP, USER의 명시적 서술 또는 �
   // 후추코어: AI가 날짜 제목을 ## 2026-09-16 · 키워드, **[09.16 | 키워드]**, [[9월 16일 - 키워드]]처럼 써도
   // 매니저 형식 [2026년 9월 16일 - 키워드] / [9월 16일 - 키워드]로 맞춥니다. 제목 표시(#·**·대괄호)가 있는 줄만 바꿉니다.
   function comboNormalizeDateHeadings(text) {
-    const DATE = String.raw`(?:(\d{4})\s*[-./년]\s*)?(\d{1,2})\s*[-./월]\s*(\d{1,2})\s*일?`;
-    const re = new RegExp(String.raw`^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*(\[{0,2})[ \t]*${DATE}[ \t]*(?:[-–—|｜:·][ \t]*)?([^\]\n]*?)[ \t]*\]{0,2}[ \t]*(?:\*\*)?[ \t]*$`);
+    const re = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*[\[❴{(]{0,2}[ \t]*(?:T\d+[ \t]*[｜|][ \t]*)?(?:([가-힣A-Za-z]{1,6})[ \t]*(?=\d{1,6}[ \t]*년))?(?:(\d{1,6})[ \t]*(?:년|[-./](?=\d{1,2}[-./]))[ \t]*)?(\d{1,2})[ \t]*[-./월][ \t]*(\d{1,2})[ \t]*일?([^\n]*?)[ \t]*[\]❵})]{0,2}[ \t]*(?:\*\*)?[ \t]*$/;
     return String(text || '').split('\n').map(line => {
-      if (/^[ \t]*\[(?:\d{1,6}년[ \t]*)?\d{1,2}월[ \t]*\d{1,2}일/.test(line) && !/^[ \t]*\[\[/.test(line)) return line; // 이미 맞는 형식
-      if (!/^[ \t]*(?:#|\*\*|\[)/.test(line)) return line;
+      if (/^[ \t]*\[(?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}년[ \t]*)?\d{1,2}월[ \t]*\d{1,2}일/.test(line) && !/^[ \t]*\[\[/.test(line)) return line; // 이미 맞는 형식
+      if (!/^[ \t]*(?:#|\*\*|\[|❴)/.test(line)) return line;
       const m = line.match(re);
       if (!m) return line;
-      const [, , year, month, day, rest] = m;
+      const [, era, year, month, day, restRaw] = m;
       const mo = Number(month), da = Number(day);
       if (!(mo >= 1 && mo <= 12 && da >= 1 && da <= 31)) return line;
-      const label = String(rest || '').replace(/\*\*/g, '').replace(/^\s*[-–—|｜:·]\s*/, '').trim();
-      return `[${year ? `${Number(year)}년 ` : ''}${mo}월 ${da}일${label ? ` - ${label}` : ''}]`;
+      let rest = String(restRaw || '').replace(/\*\*/g, '');
+      rest = rest.replace(/^[ \t]*\/[ \t]*[월화수목금토일]요일/, '').replace(/^[ \t]*\/[ \t]*\d{1,2}[:：]\d{2}/, '');
+      const dot = rest.match(/^[ \t]*·[ \t]*([^\-–—|｜]+?)[ \t]*[-–—|｜][ \t]*(.+)$/);
+      if (dot) return `[${year ? `${era || ''}${Number(year)}년 ` : ''}${mo}월 ${da}일 · ${dot[1].trim()} - ${dot[2].trim()}]`;
+      const parts = rest.split(/[｜|]/).map(x => x.replace(/^[\s\-–—:·/]+|[\s\-–—:·/]+$/g, '').trim()).filter(x => x && !/^[🟥🟧🟨🟩🟦🟪⬛⬜🔴🟠🟡🟢🔵🟣⚫⚪]+$/u.test(x));
+      const place = parts.length > 1 ? parts.shift() : '';
+      const label = parts.join(' · ');
+      const date = `${year ? `${era || ''}${Number(year)}년 ` : ''}${mo}월 ${da}일`;
+      return `[${date}${place ? ` · ${place}` : ''}${label ? ` - ${label}` : ''}]`;
     }).join('\n');
   }
-
   function isIncompleteAiSourceMessage(message) {
     const status = String(message?.status || message?.generationStatus || message?.state || '').toLowerCase();
     return ['pending','queued','streaming','generating','processing','in_progress','in-progress'].includes(status);
@@ -11093,7 +11098,7 @@ ${dialogueText}`;
     let m;
     while ((m = re.exec(src))) {
       const inner = String(m[1] || '').trim();
-      const standard = inner.match(/^((?:(\d{1,6})년[ \t]*)?(\d{1,2})월[ \t]*(\d{1,2})일)(?:[ \t]*·[ \t]*([^\-–—|｜]+?))?(?:[ \t]*[-–—|｜][ \t]*(.+))?$/);
+      const standard = inner.match(/^((?:(?:[가-힣A-Za-z]{1,6}[ \t]*)?(\d{1,6})년[ \t]*)?(\d{1,2})월[ \t]*(\d{1,2})일)(?:[ \t]*·[ \t]*([^\-–—|｜]+?))?(?:[ \t]*[-–—|｜][ \t]*(.+))?$/);
       const unknown = inner.match(/^(날짜[ \t]*(미상|미정|불명|없음))(?:[ \t]*·[ \t]*([^\-–—|｜]+?))?(?:[ \t]*[-–—|｜][ \t]*(.+))?$/);
       const eraNamePattern = 'B\\.?[ \\t]*C\\.?(?:[ \\t]*E\\.?)?|A\\.?[ \\t]*D\\.?|C\\.?[ \\t]*E\\.?|기원전|서기';
       const eraRe = new RegExp(`^((${eraNamePattern})[ \\t]*(\\d{1,6})(?:년)?(?:[ \\t]*(\\d{1,2})월[ \\t]*(\\d{1,2})일)?(?:[ \\t]*[~～](?:[ \\t]*(?:${eraNamePattern}[ \\t]*)?\\d{1,6}(?:년)?(?:[ \\t]*\\d{1,2}월[ \\t]*\\d{1,2}일)?)?)?)(?:[ \\t]*·[ \\t]*([^\\-–—|｜]+?))?(?:[ \\t]*[-–—|｜][ \\t]*(.+))?$`, 'i');
