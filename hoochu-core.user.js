@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.22
+// @version      0.17.30.23
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -34356,13 +34356,35 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     if(area==='lore')return JSON.stringify(lorePacksFor(room));
     return JSON.stringify({cards:room.storyTimelineCards||[],reviewed:room.storyTimelineLastReviewedMessageId||'',label:activeLogTimelineLabel(room)});
   }
+  // 후추코어: 리롤·응답 지연으로 기준 턴의 메시지 ID가 사라져도 이어서 진행합니다.
+  // 턴마다 '사용자 메시지 ID'와 '바로 앞 턴'을 기억해 두었다가, 기준 ID를 못 찾으면 같은 사용자 메시지의 새 답변 → 바로 앞 턴 순서로 대신 씁니다.
+  function comboRememberTurnLinks(room,turns){
+    if(!room||!Array.isArray(turns)||!turns.length)return;
+    const links=room.comboTurnLinks&&typeof room.comboTurnLinks==='object'?room.comboTurnLinks:(room.comboTurnLinks={});
+    let prev='';
+    for(const turn of turns){const k=String(turn.key||'');if(k)links[k]=[String(turn.userId||''),prev];prev=k;}
+    const ks=Object.keys(links);if(ks.length>800)for(const k of ks.slice(0,ks.length-800))delete links[k];
+  }
+  function comboRecoverTurnIndex(room,turns,key){
+    const links=room?.comboTurnLinks||{};let target=String(key||'');
+    for(let hop=0;hop<40&&target;hop++){
+      const link=links[target];if(!link)return -1;
+      const [userId,prev]=link;
+      if(userId){const byUser=(turns||[]).findIndex(turn=>String(turn.userId||'')===userId||(turn.aliases||[]).includes(userId));if(byUser>=0)return byUser;}
+      if(!prev)return -1;
+      const byPrev=rpcmFindTurnIndex(turns,prev);if(byPrev>=0)return byPrev;
+      target=prev;
+    }
+    return -1;
+  }
   function aiMemoryEffectiveCursor(room,area,turns) {
     const task=AI_MEMORY_AREAS[area].manual;
     const row=aiMemoryConfig(room).areas[area];
     const manual=manualCheckpointForTask(room,task).endMessageId;
     const keys=[row.cursor||row.baseline,manual===aiMemoryIgnoredManualAnchor(room,area)?"":manual].filter(Boolean);
     let index=-1,key='';
-    for(const candidate of keys){const found=rpcmFindTurnIndex(turns,candidate);if(found<0)throw new Error(`${AI_MEMORY_AREAS[area].label}: 기준 턴 ID를 현재 기록에서 찾지 못했습니다. 메시지 ID 변경·리롤·분기 가능성을 확인해 주세요.`);if(found>index){index=found;key=candidate;}}
+    comboRememberTurnLinks(room,turns);
+    for(const candidate of keys){let found=rpcmFindTurnIndex(turns,candidate);if(found<0)found=comboRecoverTurnIndex(room,turns,candidate);if(found<0)throw new Error(`${AI_MEMORY_AREAS[area].label}: 기준 턴 ID를 현재 기록에서 찾지 못했습니다. 메시지 ID 변경·리롤·분기 가능성을 확인해 주세요.`);if(found>index){index=found;key=String(turns[found]?.key||candidate);}}
     return {index,key};
   }
   function aiMemoryClearRangeError(row) {
@@ -34666,7 +34688,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     const settings=aiFeatureSettings(loadAiSummarySettings(),area==='timeline'?'timeline':'summary');
     const provider=settings.provider,secret=readAiSecret(provider),model=settings.models?.[provider]||'';
     if(!secret){row.status='인증 필요';row.error='API 인증 정보가 없습니다. AI · API 설정에서 연결해 주세요.';row.failedEnd=String((aiMemoryRuntime.lastCounts.get(String(room.chatId))||{}).lastKey||'');await saveRoom(room).catch(()=>{});aiMemoryRefreshStatusUi(room);throw new Error(row.error);}
-    aiMemoryRuntime.busy=true;aiMemoryRuntime.roomId=String(room.chatId);
+    aiMemoryRuntime.busy=true;aiMemoryRuntime.busySince=Date.now();aiMemoryRuntime.roomId=String(room.chatId);
     row.status='원문 확인 중';row.error='';
     const policy=Object.fromEntries(Object.keys(AI_MEMORY_AREAS).map(key=>{const config=aiMemoryConfig(room),target=config.areas[key];return [key,{autoApplyEligible:config.enabled&&target.enabled&&target.autoApply,applyRevision:target.applyRevision,globalApplyRevision:config.applyRevision,connectionStamp:JSON.stringify(aiFeatureSettings(loadAiSummarySettings(),key==='timeline'?'timeline':'summary'))}];}));
     let pairedArea='',pairedRow=null;
@@ -34767,7 +34789,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
   function comboNotifyOnce(slot, text) { if (comboNotified.get(slot) === text) return; comboNotified.set(slot, text); try { notify(text, 'warn', 7000); } catch (_) {} }
 
   // 후추코어: 위시처럼 주기마다 직접 생성·반영하는 자동 실행기. '바로 실행'과 같은 경로를 써서 내부 대기 조건에 막히지 않게 합니다.
-  const comboMem = { busy:false, last:0, retried:new Set() };
+  const comboMem = { busy:false, since:0, last:0, retried:new Set(), failAt:new Map(), backlog:false };
   async function comboApplyDraft(room, area, draft) {
     try { if (await aiMemoryTryAutoApply(room, area, draft)) return true; } catch (_) {}
     const row = aiMemoryConfig(room).areas[area];
@@ -34779,13 +34801,18 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     return true;
   }
   async function comboAutoMemoryTick(room) {
+    const now = Date.now();
+    // 멈춤 방지: 작업이 응답 없이 오래 붙잡혀 있으면(응답 전송·리롤과 겹친 경우 등) 잠금을 풀고 다시 이어갑니다.
+    if (comboMem.busy && now - comboMem.since > 240000) { comboMem.busy = false; console.warn('[후추코어] 자동 정리 잠금 해제(4분 초과)'); }
+    if (aiMemoryRuntime.busy && aiMemoryRuntime.busySince && now - aiMemoryRuntime.busySince > 360000) { aiMemoryRuntime.busy = false; console.warn('[후추코어] AI 기억정리 잠금 해제(6분 초과)'); }
     if (!room || state.currentRoom !== room || comboMem.busy || aiMemoryRuntime.busy || document.hidden || areaResetPaused(room)) return;
-    const now = Date.now(); if (now - comboMem.last < 30000) return; comboMem.last = now;
+    if (now - comboMem.last < (comboMem.backlog ? 8000 : 30000)) return; comboMem.last = now;
     const config = aiMemoryConfig(room); if (!config.enabled) return;
     if (state.autoSaveTimers?.has?.(String(room.chatId)) || state.saveStatus === 'saving') return;
-    comboMem.busy = true;
+    comboMem.busy = true; comboMem.since = now; comboMem.backlog = false;
     try {
-      const turns = await aiMemoryPlanningTurns(room, false), lastKey = String(turns.at(-1)?.key || '');
+      const refresh = now - (comboMem.refreshedAt || 0) > 120000; if (refresh) comboMem.refreshedAt = now;
+      const turns = await aiMemoryPlanningTurns(room, refresh), lastKey = String(turns.at(-1)?.key || '');
       for (const area of Object.keys(AI_MEMORY_AREAS)) {
         if (state.currentRoom !== room || !aiMemoryConfig(room).enabled) break;
         const row = aiMemoryConfig(room).areas[area]; if (!row.enabled) continue;
@@ -34795,8 +34822,10 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
         if (/원문·리롤·분기가 바뀌었습니다/.test(String(row.error || ''))) { row.error = ''; row.failedEnd = ''; if (row.status === '실패') row.status = '대기'; }
         let pending = 0; try { pending = aiMemoryPending(room, area, turns).count; } catch (error) { row.status = '시작점 확인 필요'; continue; }
         if (pending < row.interval) continue;
-        if (row.failedEnd && row.failedEnd === lastKey) continue; // 같은 마지막 턴에서 실패했으면 새 턴까지 대기
-        try { await aiMemoryGenerate(room, area, { force:true }); }
+        if (pending >= row.interval * 2) comboMem.backlog = true;
+        if (row.failedEnd && row.failedEnd === lastKey) { const at = comboMem.failAt.get(area) || 0; if (!at) { comboMem.failAt.set(area, now); continue; } if (now - at < 300000) continue; row.failedEnd = ''; } // 실패 후 5분 지나면 다시 시도
+        comboMem.failAt.delete(area);
+        try { await Promise.race([aiMemoryGenerate(room, area, { force:true }), new Promise((_, reject) => setTimeout(() => reject(new Error('응답이 4분 넘게 없어 다음 확인 때 다시 시도합니다.')), 240000))]); }
         catch (error) { comboNotifyOnce('gen:'+area, AI_MEMORY_AREAS[area].label + ' 자동 정리 보류 · ' + String(error?.message || error).slice(0, 100)); break; }
         const draft = aiMemoryConfig(room).areas[area].draft;
         if (draft && aiMemoryConfig(room).areas[area].autoApply) { try { await comboApplyDraft(room, area, draft); } catch (error) { const r = aiMemoryConfig(room).areas[area]; r.status = '자동 반영 보류 · 초안 검토'; r.autoApplyError = String(error?.message || error); comboNotifyOnce('apply:'+area, AI_MEMORY_AREAS[area].label + ' 자동 반영 보류 · ' + r.autoApplyError.slice(0, 100)); } }
