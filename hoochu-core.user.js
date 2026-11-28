@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.24
+// @version      0.17.30.25
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -26027,7 +26027,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
   }
   async function aiMemoryScopedTurns(room,areas){
     const anchors=aiMemoryScopeAnchors(room,areas),needsBeginning=areas.some(area=>!aiMemoryConfig(room).areas[area].cursor&&!aiMemoryConfig(room).areas[area].baseline&&!manualCheckpointForTask(room,AI_MEMORY_AREAS[area].manual).endMessageId);
-    const turns=await loadRpcmCompletedRange(room,needsBeginning?[]:anchors);aiMemoryCheckAnchorEvidence(room,areas,turns);return turns;
+    const turns=await loadRpcmCompletedRange(room,needsBeginning?[]:anchors,{allowMissingAnchor:true});comboRememberTurnLinks(room,turns);comboRepairAnchors(room,areas,turns);aiMemoryCheckAnchorEvidence(room,areas,turns);return turns;
   }
   async function aiMemoryStartFromNow(room,area){
     const turns=await loadLatestCompletedTurns(room),turn=turns.at(-1),row=aiMemoryConfig(room).areas[area];
@@ -34365,18 +34365,42 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     for(const turn of turns){const k=String(turn.key||'');if(k)links[k]=[String(turn.userId||''),prev];prev=k;}
     const ks=Object.keys(links);if(ks.length>800)for(const k of ks.slice(0,ks.length-800))delete links[k];
   }
-  function comboRecoverTurnIndex(room,turns,key){
+  function comboRecoverTurn(room,turns,key){
     const links=room?.comboTurnLinks||{};let target=String(key||'');
     for(let hop=0;hop<40&&target;hop++){
-      const link=links[target];if(!link)return -1;
+      const link=links[target];if(!link)return {index:-1,via:'기록 없음'};
       const [userId,prev]=link;
-      if(userId){const byUser=(turns||[]).findIndex(turn=>String(turn.userId||'')===userId||(turn.aliases||[]).includes(userId));if(byUser>=0)return byUser;}
-      if(!prev)return -1;
-      const byPrev=rpcmFindTurnIndex(turns,prev);if(byPrev>=0)return byPrev;
+      if(userId){const byUser=(turns||[]).findIndex(turn=>String(turn.userId||'')===userId||(turn.aliases||[]).includes(userId));if(byUser>=0)return {index:byUser,via:hop?'앞쪽 턴의 새 답변':'같은 사용자 메시지의 새 답변'};}
+      if(!prev)return {index:-1,via:'앞 턴 없음'};
+      const byPrev=rpcmFindTurnIndex(turns,prev);if(byPrev>=0)return {index:byPrev,via:'바로 앞 턴'};
       target=prev;
     }
-    return -1;
+    return {index:-1,via:'추적 한도 초과'};
   }
+  // 기준 메시지가 사라진 항목은 대체 턴으로 기준점을 옮기고, 무엇이 왜 바뀌었는지 기록합니다.
+  function comboRepairAnchors(room,areas,turns){
+    for(const area of areas||[]){
+      const row=aiMemoryConfig(room).areas[area];if(!row)continue;
+      for(const marker of ['lastAttemptKey','failedEnd']){
+        const value=String(row[marker]||'');if(!value||rpcmFindTurnIndex(turns,value)>=0)continue;
+        const found=comboRecoverTurn(room,turns,value);
+        room.comboAnchorLog=[...(Array.isArray(room.comboAnchorLog)?room.comboAnchorLog:[]),{at:nowIso(),area,marker,lost:value,replacement:found.index>=0?String(turns[found.index].key):'(비움)',via:found.via,loaded:turns.length}].slice(-30);
+        row[marker]=found.index>=0?String(turns[found.index].key):'';
+      }
+      const field=row.cursor?'cursor':row.baseline?'baseline':'';if(!field)continue;
+      const lost=String(row[field]);if(rpcmFindTurnIndex(turns,lost)>=0){if(/기준 RP가 사라졌습니다|기준 턴 ID를 현재 기록에서 찾지 못했습니다/.test(String(row.error||''))){row.error='';row.failedEnd='';if(row.status==='실패')row.status='대기';}continue;}
+      const {index,via}=comboRecoverTurn(room,turns,lost);
+      const entry={at:nowIso(),area,lost,replacement:index>=0?String(turns[index].key):'',via,loaded:turns.length};
+      room.comboAnchorLog=[...(Array.isArray(room.comboAnchorLog)?room.comboAnchorLog:[]),entry].slice(-30);
+      console.warn('[후추코어] 기준점 복구',entry);
+      if(index<0)continue;
+      row[field]=String(turns[index].key);
+      aiMemorySetAnchorEvidence(room,area,turns[index],true);
+      if(/기준 RP가 사라졌습니다|기준 턴 ID를 현재 기록에서 찾지 못했습니다|원문·리롤·분기가 바뀌었습니다/.test(String(row.error||''))){row.error='';row.failedEnd='';if(row.status==='실패')row.status='대기';}
+      try{comboNotifyOnce('anchor:'+area+':'+lost,`${AI_MEMORY_AREAS[area].label} 기준점 복구 · 사라진 답변 대신 ${via} 기준으로 이어갑니다`);}catch(_){}
+    }
+  }
+  function comboRecoverTurnIndex(room,turns,key){ return comboRecoverTurn(room,turns,key).index; }
   function aiMemoryEffectiveCursor(room,area,turns) {
     const task=AI_MEMORY_AREAS[area].manual;
     const row=aiMemoryConfig(room).areas[area];
@@ -34384,7 +34408,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     const keys=[row.cursor||row.baseline,manual===aiMemoryIgnoredManualAnchor(room,area)?"":manual].filter(Boolean);
     let index=-1,key='';
     comboRememberTurnLinks(room,turns);
-    for(const candidate of keys){let found=rpcmFindTurnIndex(turns,candidate);if(found<0)found=comboRecoverTurnIndex(room,turns,candidate);if(found<0)throw new Error(`${AI_MEMORY_AREAS[area].label}: 기준 턴 ID를 현재 기록에서 찾지 못했습니다. 메시지 ID 변경·리롤·분기 가능성을 확인해 주세요.`);if(found>index){index=found;key=String(turns[found]?.key||candidate);}}
+    for(const candidate of keys){let found=rpcmFindTurnIndex(turns,candidate);if(found<0)found=comboRecoverTurnIndex(room,turns,candidate);if(found<0&&candidate!==String(row.cursor||row.baseline||''))continue;if(found<0)throw new Error(`${AI_MEMORY_AREAS[area].label}: 기준 턴 ID를 현재 기록에서 찾지 못했습니다. 메시지 ID 변경·리롤·분기 가능성을 확인해 주세요.`);if(found>index){index=found;key=String(turns[found]?.key||candidate);}}
     return {index,key};
   }
   function aiMemoryClearRangeError(row) {
