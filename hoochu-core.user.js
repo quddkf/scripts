@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.25
+// @version      0.17.30.26
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -9179,6 +9179,18 @@ ${dialogueText}`;
     if (!lines.length) return String(text || '');
     return ['[[WISH_PERSON_V1]]', ...lines, '[[/WISH_PERSON_V1]]'].join('\n');
   }
+  // 후추코어: 핵심 전환(trajectory)이 한도를 넘으면 앞쪽(오래된) 전환부터 덜어내고 최신 전환은 살립니다.
+  function comboTrimTrajectory(text, limit = 1200) {
+    const src = String(text || '').trim();
+    if (src.length <= limit) return src;
+    const mark = '… ';
+    const parts = src.split(/(?<=[.!?。다요음됨함]\s)|(?<=\n)|(?=→)|(?<=;\s)|(?<=\s\/\s)/).filter(x => x && x.trim());
+    let kept = parts.slice();
+    while (kept.length > 1 && (mark + kept.join('')).trim().length > limit) kept.shift();
+    let out = (mark + kept.join('').replace(/^[\s→;\/·-]+/, '')).trim();
+    if (out.length > limit) out = mark + out.slice(out.length - (limit - mark.length)).replace(/^\S*\s/, '');
+    return out.slice(0, limit);
+  }
   function parsePersonStateOutput(text) {
     const src = comboNormalizePersonOutput(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '').trim();
     const lines = src.split('\n');
@@ -9216,7 +9228,7 @@ ${dialogueText}`;
         address:String(raw.address || '').trim(),tone:String(raw.tone || '').trim(),context:String(raw.context || '').trim(),
         official:String(raw.official || '').trim(),stance:String(raw.stance || '').trim(),conflict:String(raw.conflict || '').trim(),
         trajectory:String(raw.trajectory || '').trim(), trajectoryPresent:Object.prototype.hasOwnProperty.call(raw,'trajectory'),graph:normalizeRelationshipGraph(raw.graph,person,target),graphPresent:Object.prototype.hasOwnProperty.call(raw,'graph')};
-      if (type === 'relationship' && record.trajectory.length > 1200) { errors.push(`${i + 1}행: 핵심 전환은 1,200자를 넘을 수 없습니다.`); continue; }
+      if (type === 'relationship' && record.trajectory.length > 1200) record.trajectory = comboTrimTrajectory(record.trajectory, 1200); // 후추코어: 오래된 전환부터 덜어내 한도에 맞춤
       if (op === 'upsert' && ((type === 'knowledge' && (!KNOWLEDGE_STATUSES.includes(record.status) || !record.fact || (record.status === 'mistaken' && !record.actualFact)))
         || (type === 'speech' && !record.address && !record.tone)
         || (type === 'relationship' && !record.official && !record.stance && !record.conflict))) {
@@ -34844,7 +34856,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
         const row = aiMemoryConfig(room).areas[area]; if (!row.enabled) continue;
         if (row.draft) { if (row.autoApply) { try { if (await comboApplyDraft(room, area, row.draft)) break; } catch (error) { row.status = '자동 반영 보류 · 초안 검토'; row.autoApplyError = String(error?.message || error); comboNotifyOnce('apply:'+area, AI_MEMORY_AREAS[area].label + ' 자동 반영 보류 · ' + row.autoApplyError.slice(0, 100)); } } continue; }
         // 형식만 어긋난 실패(점검 보고만 옴·마커 누락)는 같은 구간을 한 번 더 자동 재시도합니다.
-        if (/점검 보고만으로는|WISH_PERSON_V1|결과 JSON을 읽을 수 없습니다/.test(String(row.error || '')) && row.failedEnd === lastKey && !comboMem.retried.has(area + ':' + lastKey)) { comboMem.retried.add(area + ':' + lastKey); row.failedEnd = ''; }
+        if (/점검 보고만으로는|WISH_PERSON_V1|결과 JSON을 읽을 수 없습니다|핵심 전환은 1,200자/.test(String(row.error || '')) && row.failedEnd === lastKey && !comboMem.retried.has(area + ':' + lastKey)) { comboMem.retried.add(area + ':' + lastKey); row.failedEnd = ''; }
         if (/원문·리롤·분기가 바뀌었습니다/.test(String(row.error || ''))) { row.error = ''; row.failedEnd = ''; if (row.status === '실패') row.status = '대기'; }
         let pending = 0; try { pending = aiMemoryPending(room, area, turns).count; } catch (error) { row.status = '시작점 확인 필요'; continue; }
         if (pending < row.interval) continue;
