@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.23
+// @version      0.17.30.24
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -34605,7 +34605,9 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     const pending=aiMemoryPending(room,area,turns);
     const startIndex=options.force ? Math.max(0,Number(options.startIndex??pending.index+1)) : pending.index+1;
     if(startIndex>=turns.length)throw new Error('기준점 이후 완료된 새 RP 턴이 없습니다. 이전 범위 재검토는 수동 업데이트의 범위 지정을 사용하세요.');
-    const maxEnd=Math.min(turns.length-1,startIndex+Math.max(row.interval,1)-1);
+    // 후추코어: 밀린 턴이 주기의 두 배를 넘으면 한 번에 최대 주기×2턴까지 묶어 따라잡습니다(입력 한도 안에서).
+    const span=Math.max(row.interval,1)*((Number(pending.count)||0)>=Math.max(row.interval,1)*2?2:1);
+    const maxEnd=Math.min(turns.length-1,startIndex+span-1);
     let bundle=null,endIndex=maxEnd;
     for(;endIndex>=startIndex;endIndex--){
       try{
