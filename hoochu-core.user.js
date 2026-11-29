@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.27
+// @version      0.17.30.28
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -9166,6 +9166,43 @@ ${dialogueText}`;
   }
 
   // 후추코어: AI가 마커 앞뒤에 설명·코드블록을 붙이거나 마커를 빠뜨려도 본문 JSON 줄을 읽어 냅니다.
+  // 후추코어: 인물정보 용량 관리 ---------------------------------------------
+  const COMBO_STANCE_MAX=300;
+  // '현재 의미·태도'는 지금 태도만. 길면 가장 최근 문장부터 300자 안쪽만 남깁니다.
+  function comboCapStance(text,max=COMBO_STANCE_MAX){
+    const src=String(text||'').trim();if([...src].length<=max)return src;
+    const parts=src.split(/(?<=[.!?。…])\s+/).filter(Boolean),out=[];let len=0;
+    for(let i=parts.length-1;i>=0;i--){const n=[...parts[i]].length+(out.length?1:0);if(len+n>max)break;out.unshift(parts[i]);len+=n;}
+    return out.length?out.join(' '):[...src].slice(-max).join('');
+  }
+  // 정보 차이가 있는 인지 카드: 모름·의심·오해·미확인, 숨김 기록, 같은 사실(key)에 인물별 상태가 갈림.
+  function comboKnowledgeGapTest(room){
+    const groups=new Map();
+    for(const card of normalizeKnowledgeCards(room))if(!card.archived){const k=String(card.key||'').trim();if(!k)continue;if(!groups.has(k))groups.set(k,new Set());groups.get(k).add(card.status);}
+    return card=>card.status!=='knows'||(card.hiddenFrom||[]).length>0||(Array.isArray(card.concealments)&&card.concealments.length>0)||!!String(card.concealmentNote||'').trim()||!!String(card.actualFact||'').trim()||(!!String(card.key||'').trim()&&(groups.get(String(card.key).trim())?.size||0)>1);
+  }
+  function comboBigrams(text,skip=null){const src=String(text||'').replace(/[^\p{L}\p{N}]+/gu,'');const set=new Set();for(let i=0;i<src.length-1;i++){const b=src.slice(i,i+2);if(!skip||!skip.has(b))set.add(b);}return set;}
+  // AI 기억정리용: 이번 RP와 관련된 카드·정보 차이 카드·최근 카드만 전체 값으로 보냅니다(최대 45개).
+  function comboCompactPersonExisting(room,freshTurns){
+    const cards=normalizeKnowledgeCards(room).filter(card=>!card.archived),records=normalizePersonStateRecords(room).filter(record=>record.active);
+    const names=new Set();for(const row of [...cards,...records])for(const name of [row.person,row.target])for(const b of comboBigrams(name))names.add(b);
+    const rp=comboBigrams((freshTurns||[]).map(turn=>turn.text).join('\n')),isGap=comboKnowledgeGapTest(room);
+    const scored=cards.map((card,index)=>{const bg=comboBigrams(`${card.fact} ${card.actualFact}`,names);let hit=0;for(const b of bg)if(rp.has(b))hit++;return {card,index,gap:isGap(card),score:bg.size?hit/bg.size:0,hit};});
+    const pick=new Set(),LIMIT=45;
+    for(const row of scored.filter(row=>row.hit>=4&&row.score>=0.5).sort((a,b)=>b.score-a.score))if(pick.size<LIMIT)pick.add(row.card);
+    for(const row of scored)if(row.gap&&pick.size<LIMIT)pick.add(row.card);
+    for(const row of scored.slice(-12).reverse())if(pick.size<LIMIT)pick.add(row.card);
+    const compactRoom={...room,knowledgeCards:cards.filter(card=>pick.has(card)),personStateRecords:records.map(record=>record.type==='relationship'?{...record,stance:comboCapStance(record.stance)}:record)};
+    const text=personStateExportText(compactRoom).split('\n').map(line=>{if(!line.startsWith('{'))return line;try{return JSON.stringify({op:'upsert',...JSON.parse(line)});}catch(_){return line;}}).join('\n');
+    const omitted=new Set(cards.filter(card=>!pick.has(card)).map(card=>String(card.id)));
+    return {text,omitted,included:pick.size,total:cards.length};
+  }
+  function comboPacketBreakdown(packet){
+    const src=String(packet||''),size=tag=>{const m=src.match(new RegExp(`\\[${tag}\\][\\s\\S]*?\\[\\/${tag}\\]`));return m?m[0].length:0;};
+    const parts=[['지침','GUIDE'],['기존 결과','EXISTING_RESULT'],['카드 목록','PERSON_CARD_INDEX'],['현재상태','REFERENCE_DATA'],['사용자 메모','USER_CANON_MEMO'],['새 원문','NEW_RP']].map(([label,tag])=>[label,size(tag)]);
+    const used=parts.reduce((sum,[,n])=>sum+n,0);
+    return [...parts.filter(([,n])=>n>0),['기타',Math.max(0,src.length-used)]].map(([label,n])=>`${label} ${n.toLocaleString('ko-KR')}자`).join(' · ')+` · 합계 ${src.length.toLocaleString('ko-KR')}자`;
+  }
   function comboNormalizePersonOutput(text) {
     let src = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '').replace(/[\u201C\u201D]/g, '"');
     const open = src.indexOf('[[WISH_PERSON_V1]]'), close = src.lastIndexOf('[[/WISH_PERSON_V1]]');
@@ -9384,9 +9421,10 @@ ${dialogueText}`;
     const conflict = knowledgeConflicts(room);
     const name = bundle.name;
     const player = currentPersonPlayerName(room);
+    const comboGap = room.comboKnowledgeInjectAll === true ? null : comboKnowledgeGapTest(room);
     const knowledge = room.knowledgeInjectionEnabled ? bundle.knowledge.filter(card => {
       const key = `${card.person.trim().toLocaleLowerCase()}\u0000${card.fact.trim().toLocaleLowerCase()}`;
-      return card.inject && card.fact.trim() && card.status !== 'unconfirmed'
+      return card.inject && card.fact.trim() && card.status !== 'unconfirmed' && (!comboGap || comboGap(card))
         && (card.status !== 'mistaken' || card.actualFact.trim()) && !conflict.has(key);
     }) : [];
     const speech = room.personStateInjectionEnabled ? bundle.speech.filter(record => record.inject && (!player || record.target.trim() === player)) : [];
@@ -9787,6 +9825,64 @@ ${dialogueText}`;
     return {label:short(raw.label),kind,parent:kind==='family'?endpoint(raw.parent):'',superior:kind==='hierarchy'?endpoint(raw.superior):'',group:String(raw.group||'').trim().slice(0,60),members:[...new Set((Array.isArray(raw.members)?raw.members:[]).filter(x=>typeof x==='string').map(x=>x.trim()).filter(Boolean))].slice(0,50)};
   }
 
+  // 후추코어: 일상 사실 인지 카드는 '이전 검토'로 보관하고, 불어난 '현재 의미·태도'를 지금 태도만 다시 씁니다.
+  let comboCleanupStyled=false;
+  function comboCleanupStyle(){
+    if(comboCleanupStyled)return;comboCleanupStyled=true;
+    GM_addStyle(`#rpcm-combo-cleanup-backdrop{position:fixed;inset:0;z-index:2147483606;background:var(--wish-scrim,#0008);display:grid;place-items:center;padding:16px}
+#rpcm-combo-cleanup-backdrop .rpcm-update-dialog{width:min(620px,96vw);max-height:min(88dvh,var(--rpcm-vvh,88dvh));display:flex;flex-direction:column;background:var(--wish-surface,var(--wish-card));border:1px solid var(--wish-line);border-radius:16px;overflow:hidden}
+#rpcm-combo-cleanup-backdrop header{padding:16px;display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--wish-line)}
+#rpcm-combo-cleanup-backdrop header h2{font-size:17px;margin:0 0 5px}#rpcm-combo-cleanup-backdrop header p{font-size:12px;line-height:1.6;margin:0}
+#rpcm-combo-cleanup-backdrop .rpcm-combo-cleanup-body{padding:12px 16px;overflow:auto;display:grid;gap:6px}
+#rpcm-combo-cleanup-backdrop h3{font-size:14px;margin:10px 0 4px}
+#rpcm-combo-cleanup-backdrop .rpcm-combo-cleanup-row{display:flex;gap:9px;align-items:flex-start;padding:8px 10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);font-size:13px;line-height:1.55}
+#rpcm-combo-cleanup-backdrop .rpcm-combo-cleanup-row input{margin-top:3px;flex:0 0 auto}
+#rpcm-combo-cleanup-backdrop footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--wish-line)}
+#rpcm-modal .rpcm-combo-knowledge-mode{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px 0 10px}`);
+  }
+  async function comboKnowledgeCleanup(room,overlay,button){
+    if(aiMemoryRuntime.busy){notify('AI 기억정리가 실행 중입니다. 끝난 뒤 다시 눌러 주세요.','warn');return;}
+    const settings=aiFeatureSettings(loadAiSummarySettings(),'summary'),provider=settings.provider,secret=readAiSecret(provider);
+    if(!secret){notify('AI · API 설정에서 연결한 뒤 실행해 주세요.','warn');return;}
+    const cards=normalizeKnowledgeCards(room).filter(card=>!card.archived),records=normalizePersonStateRecords(room).filter(record=>record.active&&record.type==='relationship');
+    if(!cards.length&&!records.length){notify('정리할 카드가 없습니다.','info');return;}
+    const isGap=comboKnowledgeGapTest(room),long=records.filter(record=>[...String(record.stance||'')].length>COMBO_STANCE_MAX);
+    const prompt=`[KNOWLEDGE]\n${cards.map(card=>`${card.id} | ${card.person} | ${card.status}${isGap(card)?' | GAP':''} | ${[...String(card.fact||'')].slice(0,140).join('')}`).join('\n')}\n[/KNOWLEDGE]\n\n[STANCE]\n${long.map(record=>`${record.id} | ${record.person} → ${record.target}\n${record.stance}`).join('\n\n')||'(없음)'}\n[/STANCE]`;
+    const instruction='너는 RP 인물 인지 카드 정리 담당이다. JSON 객체 하나만 출력한다. 설명·코드블록 없이.\n1) "archive": 보관할 KNOWLEDGE 카드 id 배열. 보관 대상은 두 사람이 같은 장면에서 직접 말하고 들어 서로 알고 있는 일상 사실(수면·식사·일정·사소한 대화·일회성 행동)이다. 남길 대상: 누군가 모르거나 숨기거나 의심하거나 잘못 알고 있는 사실, 비밀, 약속·계약·규칙, 신분·과거사·상처, 관계를 바꾼 사건, 이후 장면에서 누가 아는지가 중요한 정보. GAP 표시 카드는 보관하지 않는다. 판단이 애매하면 남긴다.\n2) "stance": STANCE의 각 id에 대해, 지금 시점의 감정·태도만 300자 이내로 다시 쓴 문장. 과거 경과를 나열하지 않고 가장 최근 상태를 기준으로 쓴다. 원문에 없는 사실을 만들지 않는다.\n형식: {"archive":["id"],"stance":{"id":"..."}}';
+    const label=button?.querySelector('span');const before=label?.textContent;if(button)button.disabled=true;if(label)label.textContent='정리안 생성 중…';
+    let plan;
+    try{
+      const result=await callAiSummaryProvider(provider,settings,secret,instruction,prompt,16384,()=>{},{feature:'summary',room,allowEmptyText:false});
+      const text=String(result?.text||''),a=text.indexOf('{'),b=text.lastIndexOf('}');
+      if(a<0||b<a)throw new Error('정리 결과 JSON을 읽지 못했습니다.');
+      plan=JSON.parse(text.slice(a,b+1));
+    }catch(error){notify(`인지 정리 실패: ${error.message}`,'error',6500);return;}
+    finally{if(button)button.disabled=false;if(label)label.textContent=before;}
+    const byId=new Map(cards.map(card=>[String(card.id),card])),recById=new Map(records.map(record=>[String(record.id),record]));
+    const archive=[...new Set((Array.isArray(plan?.archive)?plan.archive:[]).map(String))].map(id=>byId.get(id)).filter(card=>card&&!isGap(card));
+    const stance=Object.entries(plan?.stance&&typeof plan.stance==='object'?plan.stance:{}).map(([id,value])=>[recById.get(String(id)),comboCapStance(value)]).filter(([record,value])=>record&&value);
+    if(!archive.length&&!stance.length){notify('정리할 카드가 없다고 판단했습니다.','info');return;}
+    comboCleanupStyle();document.getElementById('rpcm-combo-cleanup-backdrop')?.remove();
+    const box=document.createElement('div');box.id='rpcm-combo-cleanup-backdrop';
+    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="인지 정리"><header><div><h2>인지 정리</h2><p>보관한 카드는 지워지지 않고 '이전 검토'에서 되살릴 수 있습니다. 바꾼 태도의 원래 값은 이 방에 백업합니다.</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header>
+      <div class="rpcm-combo-cleanup-body">${archive.length?`<h3>보관 ${archive.length}개 <small>(전체 ${cards.length}개 중)</small></h3>${archive.map(card=>`<label class="rpcm-combo-cleanup-row"><input type="checkbox" data-archive="${esc(card.id)}" checked><span><b>${esc(card.person)}</b> ${esc(card.fact)}</span></label>`).join('')}`:''}
+      ${stance.length?`<h3>현재 의미·태도 다시 쓰기 ${stance.length}개</h3>${stance.map(([record,value])=>`<label class="rpcm-combo-cleanup-row"><input type="checkbox" data-stance="${esc(record.id)}" checked><span><b>${esc(record.person)} → ${esc(record.target)}</b> ${[...String(record.stance||'')].length.toLocaleString('ko-KR')}자 → ${[...value].length}자<br>${esc(value)}</span></label>`).join('')}`:''}</div>
+      <footer><button type="button" class="rpcm-btn" data-close>취소</button><button type="button" class="rpcm-btn primary" data-apply>선택한 항목 적용</button></footer></section>`;
+    const close=()=>box.remove();
+    box.querySelectorAll('[data-close]').forEach(node=>node.onclick=close);box.onclick=event=>{if(event.target===box)close();};
+    box.querySelector('[data-apply]').onclick=async()=>{
+      const pickedArchive=new Set([...box.querySelectorAll('[data-archive]:checked')].map(node=>node.dataset.archive));
+      const pickedStance=new Set([...box.querySelectorAll('[data-stance]:checked')].map(node=>node.dataset.stance));
+      const backup={at:nowIso(),archived:[],stances:{}};
+      for(const card of archive)if(pickedArchive.has(String(card.id))){card.archived=true;backup.archived.push(String(card.id));}
+      for(const [record,value] of stance)if(pickedStance.has(String(record.id))){backup.stances[record.id]=String(record.stance||'');record.stance=value;}
+      room.comboCleanupBackups=[backup,...(Array.isArray(room.comboCleanupBackups)?room.comboCleanupBackups:[])].slice(0,5);
+      try{await saveRoom(room);await rebuildPendingKnowledgeItem(room);}catch(error){notify(`저장 후 주입 갱신 확인 필요: ${error.message}`,'warn',6000);}
+      close();notify(`인지 카드 ${backup.archived.length}개 보관 · 태도 ${Object.keys(backup.stances).length}개 정리`,'success',5000);
+      try{renderPersonCoreUi(room,overlay);}catch(_){renderModalIfOpen();}
+    };
+    document.body.appendChild(box);
+  }
   function renderPersonCoreUi(room, overlay) {
     rpcmNewBadgeSchedule();
     const host = overlay.querySelector('#rpcm-person-core'); if (!host) return;
@@ -9824,7 +9920,10 @@ ${dialogueText}`;
     const reviewPanel = row => `<section class="m3-panel" data-key="rv-${esc(row.id)}" style="--cc:var(--m3-accent)"><div class="m3-row">${badge(row.kind === 'knowledge' ? '인지' : row.kind === 'speech' ? '호칭·말투' : '관계·감정선')}<b class="m3-grow">${esc(row.title)}</b></div>${row.evidence ? `<blockquote class="m3-quote">${esc(row.evidence)}</blockquote>` : ''}${row.at ? `<p class="m3-muted">마지막 기록 · ${esc(row.at)}</p>` : ''}<div class="m3-row m3-card-actions">${personCoreButton('다시 활성화','restore',`${row.kind}|${row.id}`)}</div></section>`;
     const tabHtml = selected?'':personReaderTabs(pane,vm.archived.length);
     const actorsHtml = `<div class="m3-sechead"><span class="m3-person-heading"><b>인물 ${visibleActors.length}${hiddenActors.size?` · 숨김 ${hiddenActors.size}`:''}</b><small class="m3-muted">고정 우선 · ${personAppearanceCounts.has(roomKey)?'RP 등장 턴 빈도순':'기록 빈도순 · RP 확인 후 자동 정렬'}</small></span><span class="m3-actions">${hiddenActors.size?personCoreButton(`숨긴 인물 ${hiddenActors.size}명`,'manageHidden'):''}${personCoreButton('전체 보기','selectActor','','mini' + (selected ? '' : ' is-on'))}${personCoreButton('인물 추가','addActor')}${personCoreButton(`인지 주입 ${room.knowledgeInjectionEnabled ? 'ON' : 'OFF'}`,'toggleInjection','knowledge',room.knowledgeInjectionEnabled ? 'mini is-on' : 'mini')}</span></div><div class="m3-people" role="list" aria-label="인물 선택">${visibleActors.map(actor => `<div class="m3-who${selected === actor.name ? ' is-selected' : ''}" data-key="who-${esc(actor.name)}" data-new-actor="${esc(actor.name)}" role="listitem">${actor.pc ? '<span class="m3-me">PC</span>' : ''}${personPinButton(room,actor.name)}<button type="button" class="m3-person-open" data-person-core-action="selectActor" data-person-core-arg="${esc(actor.name)}" aria-pressed="${selected === actor.name}"><span class="m3-av">${esc(Array.from(actor.name)[0] || '?')}</span><b>${esc(actor.name)}</b><small>${esc(actor.aliases.join(' · ') || '별칭 없음')}</small></button><button type="button" class="m3-person-meta" data-person-core-action="editActor" data-person-core-arg="${esc(actor.name)}" aria-label="${esc(actor.name)} 표시 정보 편집">${personCoreIcon('edit')}</button></div>`).join('') || '<p class="m3-muted">등록된 인물이 없습니다.</p>'}</div>`;
-    const factsHtml = `<div class="m3-sechead"><span class="m3-title-help"><b>인지 현황</b><small class="m3-muted">정보 ${vm.facts.length}개 · 주입 포함 ${vm.facts.filter(fact => fact.cards.some(card => card.inject === true)).length}개</small></span>${personCoreButton('정보 추가','addFact')}</div><p class="m3-muted">노란 정보격차는 누가 누구에게 해당 사실을 실제로 숨기는지 기록한 내용입니다. ‘모름’ 상태만으로 은폐를 추정하지 않습니다. 정보 편집에서 숨기는 대상과 설명을 기록할 수 있습니다.</p>${vm.facts.map(factPanel).join('') || empty('인지 정보가 없습니다.')}`;
+    const comboGapTest = comboKnowledgeGapTest(room), comboLiveCards = (room.knowledgeCards || []).filter(card => card && !card.archived);
+    const comboGapCount = comboLiveCards.filter(card => card.inject === true && comboGapTest(card)).length;
+    const comboModeLine = `<div class="m3-toolbar rpcm-combo-knowledge-mode"><span class="m3-muted m3-grow">${room.comboKnowledgeInjectAll === true ? `주입 방식 · 주입 포함 카드 전부 (${comboLiveCards.filter(card => card.inject === true).length}개)` : `주입 방식 · 정보 차이 있는 카드만 (${comboGapCount}개). 둘 다 아는 일상 사실은 저장만 합니다.`}</span>${personCoreButton(room.comboKnowledgeInjectAll === true ? '정보 차이만 주입' : '전부 주입','comboKnowledgeMode')}${personCoreButton('인지 정리','comboKnowledgeCleanup')}</div>`;
+    const factsHtml = `<div class="m3-sechead"><span class="m3-title-help"><b>인지 현황</b><small class="m3-muted">정보 ${vm.facts.length}개 · 주입 포함 ${vm.facts.filter(fact => fact.cards.some(card => card.inject === true)).length}개</small></span>${personCoreButton('정보 추가','addFact')}</div>${comboModeLine}<p class="m3-muted">노란 정보격차는 누가 누구에게 해당 사실을 실제로 숨기는지 기록한 내용입니다. ‘모름’ 상태만으로 은폐를 추정하지 않습니다. 정보 편집에서 숨기는 대상과 설명을 기록할 수 있습니다.</p>${vm.facts.map(factPanel).join('') || empty('인지 정보가 없습니다.')}`;
     const speech = vm.records.filter(record => record.type === 'speech');
     const relations = vm.records.filter(record => record.type === 'relationship');
     const content = selected ? '<div id="rpcm-person-profiles" class="rpcm-person-profiles"></div>'
@@ -9844,6 +9943,13 @@ ${dialogueText}`;
         return;
       }
       if (action === 'manageHidden') { openPersonHiddenDialog(room,overlay); return; }
+      if (action === 'comboKnowledgeMode') {
+        room.comboKnowledgeInjectAll = room.comboKnowledgeInjectAll !== true;
+        try { await saveRoom(room); await rebuildPendingKnowledgeItem(room); renderPersonCoreUi(room,overlay); }
+        catch (error) { notify(`인물정보 주입 갱신 실패: ${error.message}`,'error',6000); }
+        return;
+      }
+      if (action === 'comboKnowledgeCleanup') { comboKnowledgeCleanup(room,overlay,button); return; }
       if (action === 'addActor' || action === 'editActor') { openPersonCoreActorDialog(room,overlay,action === 'editActor' ? arg : ''); return; }
       if (action === 'toggleInjection') {
         const enabled = arg === 'knowledge' ? !room.knowledgeInjectionEnabled : !room.personStateInjectionEnabled;
@@ -10256,8 +10362,8 @@ ${dialogueText}`;
             continue;
           }
           const fields = entry.type === 'knowledge'
-            ? {key:entry.key || old?.key || '', person:entry.person, status:entry.status, fact:entry.fact, actualFact:entry.actualFact, evidence:entry.evidence,hiddenFrom:entry.hiddenFromPresent?entry.hiddenFrom:old?.hiddenFrom||[],concealmentNote:entry.concealmentNotePresent?entry.concealmentNote:old?.concealmentNote||'',concealments:entry.concealmentsPresent?entry.concealments:old?.concealments||[], archived:false}
-            : {type:entry.type,key:entry.key || old?.key || '',person:entry.person,target:entry.target,address:entry.address,tone:entry.tone,context:entry.context,official:entry.official,stance:entry.stance,conflict:entry.conflict,graph:entry.graphPresent?entry.graph:old?.graph,trajectory:entry.type === 'relationship' ? (entry.trajectoryPresent ? entry.trajectory : String(old?.trajectory || '')) : '',evidence:entry.evidence,active:true};
+            ? {key:entry.key || old?.key || '', person:entry.person, status:entry.status, fact:entry.fact, actualFact:entry.actualFact, evidence:entry.evidence||String(old?.evidence||''),hiddenFrom:entry.hiddenFromPresent?entry.hiddenFrom:old?.hiddenFrom||[],concealmentNote:entry.concealmentNotePresent?entry.concealmentNote:old?.concealmentNote||'',concealments:entry.concealmentsPresent?entry.concealments:old?.concealments||[], archived:false}
+            : {type:entry.type,key:entry.key || old?.key || '',person:entry.person,target:entry.target,address:entry.address,tone:entry.tone,context:entry.context,official:entry.official,stance:entry.type==='relationship'?comboCapStance(entry.stance):entry.stance,conflict:entry.conflict,graph:entry.graphPresent?entry.graph:old?.graph,trajectory:entry.type === 'relationship' ? (entry.trajectoryPresent ? entry.trajectory : String(old?.trajectory || '')) : '',evidence:entry.evidence,active:true};
           if (old) Object.assign(old, fields);
           else if (entry.type === 'knowledge') room.knowledgeCards.push({id:'kc_' + Date.now().toString(36) + Math.random().toString(36).slice(2,9),...fields,inject:entry.status !== 'unconfirmed',updatedAt:nowIso()});
           else room.personStateRecords.push({id:'ps_' + Date.now().toString(36) + Math.random().toString(36).slice(2,9),...fields,inject:true});
@@ -26345,7 +26451,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
   function manualOutputContract(task, personOutputMode = 'full') {
     if (task === 'currentItems') return '현재상태.txt와 중요물품.txt에 대응하는 본문 두 개를 분리해 전체 출력합니다. 물품이 없으면 중요물품 본문은 빈 목록입니다.';
     if (task === 'logSummary') return 'FULL_OUTPUT=NO. 신규·수정·정정 날짜의 완성된 [날짜-키워드] 블록만 출력합니다. 출력하지 않은 기존 날짜는 삭제 대상이 아닙니다.';
-    if (task === 'personInfo' && personOutputMode === 'delta') return 'PERSON_OUTPUT_MODE=DELTA. 이 출력 계약은 GUIDE의 전체 카드 재출력 규칙보다 우선합니다. [[WISH_PERSON_V1]] 표식 한 쌍 사이에 이번 RP로 실제 변경·추가·종료된 카드만 한 줄 JSONL로 출력합니다. 변경 없는 기존 카드는 출력하지 않으며 저장본에서 그대로 유지합니다. upsert는 해당 카드의 아직 유효한 사실과 조건을 빠뜨리지 않은 최신 전체 값입니다. 변경이 없으면 표식 한 쌍만 출력합니다. 기존 카드는 PERSON_CARD_INDEX의 id/type/person/target 조합을 그대로 사용합니다. 인물·상대·유형이 다른 카드의 ID를 재사용하거나 추측하지 않습니다. 신규 카드는 id를 생략하고 새 key를 사용합니다. 종료는 원문 근거가 있는 op=end만 허용합니다.';
+    if (task === 'personInfo' && personOutputMode === 'delta') return 'PERSON_OUTPUT_MODE=DELTA. 이 출력 계약은 GUIDE의 전체 카드 재출력 규칙보다 우선합니다. [[WISH_PERSON_V1]] 표식 한 쌍 사이에 이번 RP로 실제 변경·추가·종료된 카드만 한 줄 JSONL로 출력합니다. 변경 없는 기존 카드는 출력하지 않으며 저장본에서 그대로 유지합니다. upsert는 해당 카드의 아직 유효한 사실과 조건을 빠뜨리지 않은 최신 전체 값입니다. 변경이 없으면 표식 한 쌍만 출력합니다. 기존 카드는 PERSON_CARD_INDEX의 id/type/person/target 조합을 그대로 사용합니다. 인물·상대·유형이 다른 카드의 ID를 재사용하거나 추측하지 않습니다. 신규 카드는 id를 생략하고 새 key를 사용합니다. 종료는 원문 근거가 있는 op=end만 허용합니다. 인지(knowledge) 카드는 정보 차이가 있을 때만 새로 만든다: 누군가 모르거나·숨기거나·의심하거나·잘못 알고 있는 사실, 또는 이후 장면에서 누가 아는지가 중요한 비밀·약속·규칙·신분·과거사. 두 사람이 같은 장면에서 직접 말하고 들은 일상 사실(수면·식사·일정·사소한 대화·일회성 행동)은 인지 카드로 만들지 않는다. relationship의 stance는 지금 시점의 감정·태도만 300자 이내로 쓴다. 기존 stance에 새 장면을 덧붙여 누적하지 않는다. 관계가 바뀐 경위는 trajectory에만 둔다.';
     if (task === 'personInfo') return '[[WISH_PERSON_V1]] 표식 한 쌍 사이에 현재 유효한 모든 카드를 한 줄 JSONL로 출력하고, 이번에 근거가 확인된 종료만 op=end로 넣습니다.';
     return '[TIMELINE] 안에 기존 REF와 신규 REF=NEW를 포함한 전체 카드 배열을 출력합니다. 잠금 카드는 바꾸지 않습니다.';
   }
@@ -27513,7 +27619,9 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
           : !!timelineRun.masterSnapshot.length;
     const mode = hasExisting ? 'CONTINUE' : 'INITIAL';
     const personOutputMode = task === 'personInfo' ? 'delta' : '';
-    const personIndex = task === 'personInfo' ? `\n\n[PERSON_CARD_INDEX]\n${JSON.stringify([...normalizeKnowledgeCards(snapshotRoom),...normalizePersonStateRecords(snapshotRoom)].map(card=>({id:card.id,type:card.type||'knowledge',person:card.person,target:card.type==='knowledge'?'':card.target})))}\n[/PERSON_CARD_INDEX]` : '';
+    const comboCompact = task === 'personInfo' && selection.comboCompact ? comboCompactPersonExisting(structuredClone(snapshotRoom), fresh) : null;
+    const personIndex = task === 'personInfo' ? `\n\n[PERSON_CARD_INDEX]\n${JSON.stringify([...normalizeKnowledgeCards(snapshotRoom),...normalizePersonStateRecords(snapshotRoom)].map(card=>({id:card.id,type:card.type||'knowledge',person:card.person,target:card.type==='knowledge'?'':card.target,...(comboCompact?.omitted.has(String(card.id))?{summary:[...String(card.fact||'')].slice(0,60).join('')}:{})})))}\n[/PERSON_CARD_INDEX]` : '';
+    const packetExisting = comboCompact ? `[COMPACT_EXISTING] 인지 카드 ${comboCompact.total}개 중 이번 RP와 관련됐거나 정보 차이가 있거나 최근인 ${comboCompact.included}개만 전체 값으로 실었다. 나머지는 PERSON_CARD_INDEX에 id와 summary만 있다. summary만 있는 카드는 저장본에 그대로 유지되므로 출력하지 않는다. 새 사실이 어떤 summary와 같은 내용이면 새 카드를 만들지 않는다.\n${comboCompact.text}` : existing;
     const guide = manualGuideForTask(room, task);
     if (!String(guide.text || '').trim()) throw new Error('작업 지침이 비어 있습니다. 지침 편집 내용을 확인해 주세요.');
     const guideMeta = manualGuideMetadata(room, task, guide);
@@ -27521,7 +27629,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
     const memoBlock = userCanonMemoBlock(snapshotRoom);
     const sourceStart = String(fresh[0].key), sourceEnd = String(fresh.at(-1).key);
     const sourceManifest = fresh.map(turn => ({ messageId:String(turn.key), contentHash:simpleHash(turn.text) }));
-    const packetBase = `[RP_MANAGER_TASK]\nTASK=${task}\nMODE=${mode}\nPACKET_MODE=${packetMode}\nSOURCE_RANGE=${rangeMode}\nSOURCE_START=${sourceStart}\nSOURCE_END=${sourceEnd}\nTURN_COUNT=${fresh.length}\nFULL_OUTPUT=${personOutputMode === 'delta' ? 'NO' : info.fullOutput ? 'YES' : 'NO'}${personOutputMode ? `\nPERSON_OUTPUT_MODE=${personOutputMode.toUpperCase()}` : ''}\nFACT_SOURCE=THIS_PACKET_ONLY\nROOM_SCOPE=${String(room.chatId || '')}${task === 'timeline' || task === 'logSummary' ? `\nACTIVE_TIMELINE=${activeLogTimelineLabel(snapshotRoom)}` : ''}\nGUIDE_NAME=${guideMeta.name}\nGUIDE_VERSION=${guideMeta.version}\nGUIDE_HASH=${guideMeta.hash}\nGUIDE_SOURCE=${guideMeta.source}\n[/RP_MANAGER_TASK]${guideBlock}${memoBlock ? `\n\n${memoBlock}` : ''}\n\n[EXISTING_RESULT]\n${existing}\n[/EXISTING_RESULT]${personIndex}\n\n[REFERENCE_DATA]\n${manualReferenceData(snapshotRoom, task)}\n[/REFERENCE_DATA]\n\n[SOURCE_MANIFEST]\n${JSON.stringify(sourceManifest, null, 2)}\n[/SOURCE_MANIFEST]\n\n[NEW_RP]\n${formatAiDialogueTurns(fresh)}\n[/NEW_RP]\n\n[OUTPUT_CONTRACT]\n${manualOutputContract(task, personOutputMode)}\n[/OUTPUT_CONTRACT]`;
+    const packetBase = `[RP_MANAGER_TASK]\nTASK=${task}\nMODE=${mode}\nPACKET_MODE=${packetMode}\nSOURCE_RANGE=${rangeMode}\nSOURCE_START=${sourceStart}\nSOURCE_END=${sourceEnd}\nTURN_COUNT=${fresh.length}\nFULL_OUTPUT=${personOutputMode === 'delta' ? 'NO' : info.fullOutput ? 'YES' : 'NO'}${personOutputMode ? `\nPERSON_OUTPUT_MODE=${personOutputMode.toUpperCase()}` : ''}\nFACT_SOURCE=THIS_PACKET_ONLY\nROOM_SCOPE=${String(room.chatId || '')}${task === 'timeline' || task === 'logSummary' ? `\nACTIVE_TIMELINE=${activeLogTimelineLabel(snapshotRoom)}` : ''}\nGUIDE_NAME=${guideMeta.name}\nGUIDE_VERSION=${guideMeta.version}\nGUIDE_HASH=${guideMeta.hash}\nGUIDE_SOURCE=${guideMeta.source}\n[/RP_MANAGER_TASK]${guideBlock}${memoBlock ? `\n\n${memoBlock}` : ''}\n\n[EXISTING_RESULT]\n${packetExisting}\n[/EXISTING_RESULT]${personIndex}\n\n[REFERENCE_DATA]\n${manualReferenceData(snapshotRoom, task)}\n[/REFERENCE_DATA]\n\n[SOURCE_MANIFEST]\n${JSON.stringify(sourceManifest, null, 2)}\n[/SOURCE_MANIFEST]\n\n[NEW_RP]\n${formatAiDialogueTurns(fresh)}\n[/NEW_RP]\n\n[OUTPUT_CONTRACT]\n${manualOutputContract(task, personOutputMode)}\n[/OUTPUT_CONTRACT]`;
     const packet = withManualFullBuildNotice(packetBase.replace('[/RP_MANAGER_TASK]',`[/RP_MANAGER_TASK]\n\n${aiMemoryHistoryForPacket(room,task,startIndex,endIndex,turns)}`), selection.fullBuild);
     if (packet.length > 600000) throw manualPacketSizeError(packet.length, rangeMode === 'full');
     const draft = { createdAt:Date.now(), startMessageId:sourceStart, endMessageId:sourceEnd, turnCount:fresh.length, sourceManifest, sourceHash:simpleHash(JSON.stringify(sourceManifest)), guideSource:guide.source, guideHash:guideMeta.hash, packetMode, packet, rangeMode, startIndex, endIndex, checkpointIndex, fullBuild:selection.fullBuild || null };
@@ -27816,8 +27924,8 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
           ended++; continue;
         }
         const fields = entry.type === 'knowledge'
-          ? { key:entry.key || old?.key || '', person:entry.person, status:entry.status, fact:entry.fact, actualFact:entry.actualFact, evidence:entry.evidence, hiddenFrom:entry.hiddenFromPresent?entry.hiddenFrom:structuredClone(old?.hiddenFrom||[]), concealmentNote:entry.concealmentNotePresent?entry.concealmentNote:String(old?.concealmentNote||''), concealments:entry.concealmentsPresent?entry.concealments:structuredClone(old?.concealments||[]), archived:false }
-          : { type:entry.type, key:entry.key || old?.key || '', person:entry.person, target:entry.target, address:entry.address, tone:entry.tone, context:entry.context, official:entry.official, stance:entry.stance, conflict:entry.conflict, graph:entry.graphPresent?entry.graph:old?.graph, trajectory:entry.type === 'relationship' ? (entry.trajectoryPresent ? entry.trajectory : String(old?.trajectory || '')) : '', evidence:entry.evidence, active:true };
+          ? { key:entry.key || old?.key || '', person:entry.person, status:entry.status, fact:entry.fact, actualFact:entry.actualFact, evidence:entry.evidence||String(old?.evidence||''), hiddenFrom:entry.hiddenFromPresent?entry.hiddenFrom:structuredClone(old?.hiddenFrom||[]), concealmentNote:entry.concealmentNotePresent?entry.concealmentNote:String(old?.concealmentNote||''), concealments:entry.concealmentsPresent?entry.concealments:structuredClone(old?.concealments||[]), archived:false }
+          : { type:entry.type, key:entry.key || old?.key || '', person:entry.person, target:entry.target, address:entry.address, tone:entry.tone, context:entry.context, official:entry.official, stance:entry.type==='relationship'?comboCapStance(entry.stance):entry.stance, conflict:entry.conflict, graph:entry.graphPresent?entry.graph:old?.graph, trajectory:entry.type === 'relationship' ? (entry.trajectoryPresent ? entry.trajectory : String(old?.trajectory || '')) : '', evidence:entry.evidence, active:true };
         if (old) { Object.assign(old, fields); changed++; }
         else if (entry.type === 'knowledge') { candidate.knowledgeCards.push({ id:'kc_' + Date.now().toString(36) + Math.random().toString(36).slice(2,9), ...fields, inject:entry.status !== 'unconfirmed', updatedAt:nowIso() }); added++; }
         else { candidate.personStateRecords.push({ id:'ps_' + Date.now().toString(36) + Math.random().toString(36).slice(2,9), ...fields, inject:true }); added++; }
@@ -34667,15 +34775,15 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     // 후추코어: 밀린 턴이 주기의 두 배를 넘으면 한 번에 최대 주기×2턴까지 묶어 따라잡습니다(입력 한도 안에서).
     const span=Math.max(row.interval,1)*((Number(pending.count)||0)>=Math.max(row.interval,1)*2?2:1);
     const maxEnd=Math.min(turns.length-1,startIndex+span-1);
-    let bundle=null,endIndex=maxEnd;
+    let bundle=null,endIndex=maxEnd,oversize='';
     for(;endIndex>=startIndex;endIndex--){
       try{
-        const candidate=await buildManualUpdatePacket(room,AI_MEMORY_AREAS[area].manual,'standalone',{mode:'custom',startKey:turns[startIndex].key,endKey:turns[endIndex].key,loadedTurns:turns,dryRun:true,priorCheckpoint:aiMemoryIgnoredManualAnchor(room,area)});
-        if(candidate.draft.packet.length>120000)continue;
+        const candidate=await buildManualUpdatePacket(room,AI_MEMORY_AREAS[area].manual,'standalone',{mode:'custom',startKey:turns[startIndex].key,endKey:turns[endIndex].key,loadedTurns:turns,dryRun:true,priorCheckpoint:aiMemoryIgnoredManualAnchor(room,area),comboCompact:true});
+        if(candidate.draft.packet.length>120000){oversize=candidate.draft.packet;continue;}
         bundle=candidate;break;
       }catch(error){if(error.code!=='RPCM_FULL_SPLIT_REQUIRED'&&!/안전 표시 한도/.test(error.message))throw error;}
     }
-    if(!bundle)throw new Error('한 턴 또는 지침·기존 결과가 API 안전 입력량을 넘습니다. 수동 작업자료 범위를 사용해 주세요.');
+    if(!bundle)throw new Error(`한 턴 또는 지침·기존 결과가 API 안전 입력량(120,000자)을 넘습니다.${oversize?` 구성: ${comboPacketBreakdown(oversize)}`:''}`);
     return {startIndex,endIndex,bundle};
   }
   async function refinerRecallReference(targetText,recentMessages,roomKey,options={}) {
