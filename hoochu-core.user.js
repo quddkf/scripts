@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.26
+// @version      0.17.30.27
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -12269,7 +12269,10 @@ ${dialogueText}`;
   // whose answer was lost, and anything else (with the read itself answered) turns UTF-16LE off and goes as UTF-8 to `netFallback`.
   // Over the budget in UTF-8, the server first gets back the first `restore` text that fits (when the UTF-16LE copy may have
   // changed it) and the caller picks again under the budget (WISH_CARRIER_UTF8_REFIT), as after a 413; serverText is what it holds.
+  var comboHistoryReads=0;
   async function sendCarrierPatch(url,text,{timeoutMs=0,read=null,restore=[],netFallback=''}={}) {
+    // 후추코어: 다른 자동 기능이 기록을 읽는 중이면 최대 15초 기다렸다가 씁니다(읽기 중단 방지).
+    for(let waited=0;comboHistoryReads>0&&waited<15000;waited+=500)await sleep(500);
     const send=(to,message,encoding)=>apiRequest('PATCH',to,{message},null,{...(timeoutMs?{timeoutMs}:{}),encoding});
     let to=url;
     if(carrierBody(text).encoding==='utf-16le'){
@@ -30689,13 +30692,27 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
     n.lastInventoryHash=longTermInventoryHash(inventory);
     await saveRoom(room);longTermRuntime.inventory=inventory;
   }
-  async function longTermNativeSource(room) {
+  async function longTermNativeSource(room,repaired=false) {
     const n=longTermState(room).nativeAuto;
     if(!n.scopeReady)throw new Error('먼저 지금부터 관리를 눌러 주세요.');
     const key=n.sourceCursor||n.scopeAnchorKey,hash=n.sourceCursor?n.sourceCursorHash:n.scopeAnchorHash;
-    const all=await loadRpcmCompletedRange(room,key?[key]:[]);
-    const anchor=key?rpcmFindTurnIndex(all,key):-1;
-    if(key&&(anchor<0||simpleHash(String(all[anchor].text))!==hash))throw new Error('관리 기준 RP가 삭제·수정·리롤되었습니다. 지금부터 관리로 시작점을 다시 설정해 주세요.');
+    const all=await loadRpcmCompletedRange(room,key?[key]:[],key?{allowMissingAnchor:true}:{});
+    comboRememberTurnLinks(room,all);
+    let anchor=key?rpcmFindTurnIndex(all,key):-1;
+    // 후추코어: 기준 답변이 리롤로 사라지면 대체 턴으로 옮기고, 글만 수정된 경우 기준 지문을 갱신합니다.
+    if(key&&anchor<0){
+      const found=comboRecoverTurn(room,all,key);
+      room.comboAnchorLog=[...(Array.isArray(room.comboAnchorLog)?room.comboAnchorLog:[]),{at:nowIso(),area:'longTerm',lost:key,replacement:found.index>=0?String(all[found.index].key):'',via:found.via,loaded:all.length}].slice(-30);
+      if(found.index<0)throw new Error('관리 기준 RP가 삭제·수정·리롤되었습니다. 지금부터 관리로 시작점을 다시 설정해 주세요.');
+      anchor=found.index;
+      try{comboNotifyOnce('anchor:longTerm:'+key,`장기기억 기준점 복구 · 사라진 답변 대신 ${found.via} 기준으로 이어갑니다`);}catch(_){}
+    }
+    if(key&&(String(all[anchor].key)!==key||simpleHash(String(all[anchor].text))!==hash)){
+      const newKey=String(all[anchor].key),newHash=simpleHash(String(all[anchor].text));
+      if(n.sourceCursor){n.sourceCursor=newKey;n.sourceCursorHash=newHash;}else{n.scopeAnchorKey=newKey;n.scopeAnchorHash=newHash;}
+      await saveRoom(room).catch(()=>{});
+      if(!repaired)return await longTermNativeSource(room,true);
+    }
     const settled=settledAutomaticTurns(all),end=Math.max(anchor+1,settled.length-n.excludeRecentTurns);
     const available=settled.slice(anchor+1,end),turns=available.slice(0,n.readTurns);
     return {turns,pendingCount:Math.max(0,settled.length-anchor-1),availableCount:available.length,stamp:turns.length?{nativeScopeSource:true,roomId:String(room.chatId),chatId:String(apiChatIdOf(room)),scopeHash:longTermNativeScopeHash(room),anchorKey:key,anchorHash:hash,firstKey:String(turns[0].key),lastKey:String(turns.at(-1).key),sourceTurns:turns.map(t=>[String(t.key),String(t.text)]),memoHash:simpleHash(userCanonMemoBlock(room)),guideHash:longTermGuideHash(room,'native')}:null};
@@ -30948,7 +30965,7 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
   }
   async function longTermNativePoll(room,force=false) {
     const native=longTermState(room).nativeAuto;
-    if((!native.enabled&&!force)||Date.now()<native.retryAfter||native.consecutiveFailures>=3)return;
+    if((!native.enabled&&!force)||(!force&&Date.now()<native.retryAfter))return;
     if(!native.scopeReady){
       if(native.pendingApply){native.status='기존 정리 계획 확인 필요 · 지금부터 관리';await saveRoom(room);return;}
       await longTermWithLock(room,'native-scope',()=>longTermStartNativeScope(room));
@@ -31000,10 +31017,16 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
     try{
       if(!aiMemoryEditingNow())await longTermNativePoll(room,force);
     }catch(error){
-      const native=meta.nativeAuto;
-      native.error=String(error?.message||error);native.status='보류 · 계획 확인';
+      const native=meta.nativeAuto,message=String(error?.message||error);
+      // 후추코어: 읽는 도중 원문이 바뀐 일시적 충돌은 실패로 세지 않고 20초 뒤 다시 시도합니다.
+      if(rpcmIsHistoryStale(error)||/원문 상태가 바뀌었습니다|원문이 변경되었거나|응답교정 확인 중|목록이 변경됐습니다|목록이 계획 이후 바뀌었습니다|다른 장기기억 작업이 진행 중/.test(message)){
+        native.error='';native.status='원문 변경 감지 · 20초 후 자동 재시도';native.retryAfter=Date.now()+20000;
+        await saveRoom(room).catch(()=>{});console.info('[후추코어] 장기기억 재시도 예약',message);return;
+      }
+      native.error=message;native.status='보류 · 잠시 후 자동 재시도';
       native.consecutiveFailures=Math.min(3,native.consecutiveFailures+1);
-      native.retryAfter=Date.now()+60000*native.consecutiveFailures;
+      // 세 번 연속 실패해도 멈추지 않고 10분 뒤 다시 시도합니다.
+      native.retryAfter=Date.now()+(native.consecutiveFailures>=3?600000:60000*native.consecutiveFailures);
       await saveRoom(room).catch(()=>{});console.warn('[RP Manager] 장기기억 자동 정리 보류',error);
     }finally{longTermRuntime.busy=false;longTermRefreshUi(room);}
   }
@@ -38538,6 +38561,24 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     // Anchor/recent callers keep the original early-stop semantics, but use the new 300→50 pager.
     return await rpcmLegacyLoadCompletedRange(room,anchors,options);
   };
+  // 후추코어: 기록을 읽는 동안 다른 자동 기능이 숨김 블록을 다시 써서 '원문 상태가 바뀌었습니다'로 끊기면,
+  // 같은 방일 때 처음부터 다시 읽습니다(최대 3회). 읽는 중에는 숨김 블록 PATCH가 잠깐 기다립니다.
+  {
+    const comboBaseLoadRange=loadRpcmCompletedRange;
+    loadRpcmCompletedRange=async function(room,anchorKeys=[],options={}){
+      comboHistoryReads++;
+      try{
+        for(let attempt=0;;attempt++){
+          try{return await comboBaseLoadRange(room,anchorKeys,options);}
+          catch(error){
+            if(!rpcmIsHistoryStale(error)||attempt>=3||state.currentRoom!==room)throw error;
+            await sleep(1200+attempt*1500);
+            if(state.currentRoom!==room)throw error;
+          }
+        }
+      }finally{comboHistoryReads=Math.max(0,comboHistoryReads-1);}
+    };
+  }
   loadManualCompletedTurns=async function(room,options={}){if(state.currentRoom!==room)throw rpcmHistoryStale('현재 방이 바뀌었습니다.');const turns=await loadRpcmCompletedRange(room,[],options);personCollectAppearances(room,turns);return turns;};
 
   // -------------------------- P1: JSON Repair / Hold --------------------------
