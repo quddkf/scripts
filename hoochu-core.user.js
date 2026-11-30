@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.31
+// @version      0.17.30.32
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -9888,16 +9888,66 @@ ${dialogueText}`;
   function comboRoomTopFields(room){
     return Object.entries(room||{}).map(([key,value])=>[key,comboTextBytes(JSON.stringify(value)??'')]).sort((a,b)=>b[1]-a[1]).slice(0,3).filter(([,n])=>n>2048).map(([key,n])=>`${key} ${comboBytes(n)}`).join(' · ');
   }
+  // 후추코어: 크랙 사이트 저장소 내역 — 이 사이트를 함께 쓰는 모든 데이터베이스·캐시를 크기순으로 보여줍니다(읽기 전용).
+  function comboValueBytes(value){
+    if(value==null)return 0;
+    if(typeof Blob!=='undefined'&&value instanceof Blob)return value.size;
+    if(value instanceof ArrayBuffer)return value.byteLength;
+    if(ArrayBuffer.isView(value))return value.byteLength;
+    if(typeof value==='string')return comboTextBytes(value);
+    if(typeof value!=='object')return 8;
+    let total=0;
+    if(Array.isArray(value)){for(const item of value)total+=comboValueBytes(item)+1;return total+2;}
+    for(const [key,item] of Object.entries(value))total+=key.length+comboValueBytes(item)+2;
+    return total+2;
+  }
+  function comboIdb(request){return new Promise((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});}
+  async function comboMeasureDatabase(name){
+    const db=await new Promise((resolve,reject)=>{const request=indexedDB.open(name);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);request.onblocked=()=>reject(new Error('다른 탭이 사용 중'));request.onupgradeneeded=()=>{try{request.transaction.abort();}catch(_){}};});
+    db.onversionchange=()=>db.close();
+    const stores=[];let total=0;
+    try{
+      for(const storeName of [...db.objectStoreNames]){
+        const tx=db.transaction(storeName,'readonly'),store=tx.objectStore(storeName);
+        const count=await comboIdb(store.count());
+        let sampled=0,sampleBytes=0;
+        await new Promise(resolve=>{const request=store.openCursor();request.onsuccess=()=>{const cursor=request.result;if(!cursor||sampled>=25)return resolve();sampleBytes+=comboValueBytes(cursor.value);sampled++;cursor.continue();};request.onerror=()=>resolve();});
+        const estimate=sampled?Math.round(sampleBytes/sampled*count):0;total+=estimate;stores.push({name:storeName,count,estimate});
+      }
+    }finally{db.close();}
+    return {total,stores};
+  }
+  async function comboStorageBreakdown(){
+    const rows=[],own=new Set([APP.dbName,'wish-rp-semantic-derived-v1']);
+    let names=[];try{names=(await indexedDB.databases?.())||[];}catch(_){names=[];}
+    for(const info of names){if(!info?.name)continue;try{const m=await comboMeasureDatabase(info.name);rows.push({kind:'데이터베이스',name:info.name,own:own.has(info.name),bytes:m.total,detail:m.stores.sort((a,b)=>b.estimate-a.estimate).slice(0,4).map(st=>`${st.name} ${st.count.toLocaleString('ko-KR')}개 ≈${comboBytes(st.estimate)}`).join(' · ')});}catch(error){rows.push({kind:'데이터베이스',name:info.name,own:own.has(info.name),bytes:0,detail:`열 수 없음: ${error.message||error}`});}}
+    if(typeof caches!=='undefined'){
+      try{for(const name of await caches.keys()){const cache=await caches.open(name),keys=await cache.keys();let sampled=0,bytes=0,opaque=0;for(const request of keys.slice(0,15)){try{const response=await cache.match(request);if(!response)continue;if(response.type==='opaque'){opaque++;continue;}bytes+=(await response.clone().blob()).size;sampled++;}catch(_){}}
+        rows.push({kind:'캐시',name,own:false,bytes:sampled?Math.round(bytes/sampled*keys.length):0,detail:`${keys.length.toLocaleString('ko-KR')}개 파일${opaque?` · 외부 파일 ${opaque}개는 크기 확인 불가(Safari가 실제보다 크게 계산할 수 있음)`:''}`});}}catch(_){}
+    }
+    try{let bytes=0;for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);bytes+=comboTextBytes(key)+comboTextBytes(localStorage.getItem(key));}rows.push({kind:'로컬 저장소',name:'localStorage',own:false,bytes,detail:`${localStorage.length}개 항목`});}catch(_){}
+    return rows.sort((a,b)=>b.bytes-a.bytes);
+  }
   async function comboOpenRoomManager(){
     comboCleanupStyle();
     document.getElementById('rpcm-combo-rooms-backdrop')?.remove();
     const box=document.createElement('div');box.id='rpcm-combo-rooms-backdrop';
-    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="저장된 RP 관리"><header><div><h2>저장된 RP 관리</h2><p>체크한 RP의 후추코어 자료를 지웁니다. 크랙 채팅 자체는 지워지지 않습니다. 지우기 전에 선택한 RP만 담은 백업 JSON을 먼저 내려받습니다.</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body" data-body><p>저장공간 확인 중…</p></div><footer><button type="button" class="rpcm-btn" data-orphans hidden></button><span class="rpcm-combo-grow"></span><button type="button" class="rpcm-btn" data-close>닫기</button><button type="button" class="rpcm-btn primary" data-delete disabled>선택한 RP 삭제</button></footer></section>`;
+    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="저장된 RP 관리"><header><div><h2>저장된 RP 관리</h2><p>체크한 RP의 후추코어 자료를 지웁니다. 크랙 채팅 자체는 지워지지 않습니다. 지우기 전에 선택한 RP만 담은 백업 JSON을 먼저 내려받습니다.</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body" data-body><p>저장공간 확인 중…</p></div><footer><button type="button" class="rpcm-btn" data-breakdown>사이트 저장소 내역</button><button type="button" class="rpcm-btn" data-orphans hidden></button><span class="rpcm-combo-grow"></span><button type="button" class="rpcm-btn" data-close>닫기</button><button type="button" class="rpcm-btn primary" data-delete disabled>선택한 RP 삭제</button></footer></section>`;
     const close=()=>box.remove();box.querySelectorAll('[data-close]').forEach(node=>node.onclick=close);box.onclick=event=>{if(event.target===box)close();};
     document.body.appendChild(box);
     const body=box.querySelector('[data-body]'),deleteButton=box.querySelector('[data-delete]'),orphanButton=box.querySelector('[data-orphans]');
     const currentId=String(state.currentRoom?.chatId||'');
     let rooms=[];
+    box.querySelector('[data-breakdown]').onclick=async event=>{
+      const button=event.currentTarget;button.disabled=true;button.textContent='확인 중…';
+      try{
+        const rows=await comboStorageBreakdown(),estimate=await navigator.storage?.estimate?.().catch(()=>null);
+        const measured=rows.reduce((sum,row)=>sum+row.bytes,0);
+        body.insertAdjacentHTML('afterbegin',`<div class="rpcm-combo-breakdown"><h3>사이트 저장소 내역</h3><p class="m3-muted">브라우저가 알려준 전체 사용량 ${estimate?.usage?comboBytes(estimate.usage):'알 수 없음'} · 아래에서 직접 잰 합계 ≈${comboBytes(measured)}${estimate?.usage&&estimate.usage>measured*3?'<br>직접 잰 합계보다 전체 사용량이 훨씬 크면, 외부 캐시 계산이나 Safari 데이터베이스 파일이 줄지 않고 남은 공간일 가능성이 큽니다.':''}</p>${rows.map(row=>`<div class="rpcm-combo-cleanup-row"><span><b>${esc(row.name)}</b> <small>${esc(row.kind)}${row.own?' · 후추코어':''}</small><br><small>≈${comboBytes(row.bytes)}${row.detail?` · ${esc(row.detail)}`:''}</small></span></div>`).join('')||'<p>확인할 수 있는 저장소가 없습니다.</p>'}<p class="m3-muted">크기는 일부를 표본으로 잰 추정치입니다. 후추코어 것이 아닌 항목은 여기서 지우지 않습니다.</p></div>`);
+        body.scrollTop=0;
+      }catch(error){notify(`저장소 내역 확인 실패: ${error.message}`,'error',6500);}
+      finally{button.disabled=false;button.textContent='사이트 저장소 내역';}
+    };
     const render=async()=>{
       await flushRescueCopies().catch(()=>{});
       rooms=await getAllRooms();
@@ -34608,6 +34658,8 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     config.applyRevision=Number(config.applyRevision)||0;
     if (!config.areas || typeof config.areas!=='object') config.areas={};
     if (!Array.isArray(config.undo)) config.undo=[];
+    // 후추코어: 되돌리기 사본은 항목마다 최근 3개만 남깁니다(전체 사본이 계속 쌓여 방이 무거워지는 문제).
+    if (config.undo.length > 3) { const seen = new Map(); config.undo = config.undo.slice().reverse().filter(entry => { const n = (seen.get(entry?.area) || 0) + 1; seen.set(entry?.area, n); return n <= 3; }).reverse(); }
     for(const [key,meta] of Object.entries(AI_MEMORY_AREAS)) {
       const row=config.areas[key] && typeof config.areas[key]==='object' ? config.areas[key] : {};
       row.enabled=row.enabled===true;
