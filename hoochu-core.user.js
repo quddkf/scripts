@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.30
+// @version      0.17.30.31
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -5104,9 +5104,41 @@ USER 캐릭터의 다음 항목은 직접 RP, USER의 명시적 서술 또는 �
   }
   // 후추코어: AI가 날짜 제목을 ## 2026-09-16 · 키워드, **[09.16 | 키워드]**, [[9월 16일 - 키워드]]처럼 써도
   // 매니저 형식 [2026년 9월 16일 - 키워드] / [9월 16일 - 키워드]로 맞춥니다. 제목 표시(#·**·대괄호)가 있는 줄만 바꿉니다.
+  // 후추코어: 날짜 제목 변형 보정 — 요일, '│' 상태창형, 대괄호 없는 제목.
+  const COMBO_WEEKDAY = '(?:\\(\\s*[월화수목금토일](?:요일)?\\s*\\)|[월화수목금토일]요일|[월화수목금토일](?=\\s*(?:[·\\-–—|｜│\\]]|$)))';
+  function comboStripHeadingWeekday(line) {
+    const src = String(line || '');
+    if (!/^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*[\[❴]?[ \t]*(?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}[ \t]*년[ \t]*)?\d{1,2}[ \t]*월[ \t]*\d{1,2}[ \t]*일/.test(src)) return src;
+    return src.replace(new RegExp(`(\\d{1,2}[ \\t]*일)[ \\t]*,?[ \\t]*${COMBO_WEEKDAY}`), '$1');
+  }
+  const COMBO_HUD_DATE = /^(?:([가-힣A-Za-z]{1,6}?)[ \t]*)?(?:(\d{1,6})[ \t]*(?:년[ \t]*|[./-](?=[ \t]*\d{1,2}[ \t]*(?:[./-]|월))))?(\d{1,2})[ \t]*(?:월|[./-])[ \t]*(\d{1,2})(?:[ \t]*일)?(?=$|[\s./(,·]|[월화수목금토일])/;
+  function comboHudDateHeading(line) {
+    const src = String(line || '');
+    if (/^[ \t]*[-•*][ \t]/.test(src) || (src.match(/[│｜|]/g) || []).length < 2) return null;
+    const inner = src.trim().replace(/^#{1,6}[ \t]*/, '').replace(/^\*\*|\*\*$/g, '').replace(/^[\[❴{(]+|[\]❵})]+$/g, '').trim();
+    const segs = inner.split(/[ \t]*[│｜|][ \t]*/);
+    let at = -1, m = null;
+    for (let i = 0; i < segs.length; i++) { const hit = segs[i].trim().match(COMBO_HUD_DATE); if (hit && !/^\d+턴$/.test(segs[i].trim())) { const mo = Number(hit[3]), da = Number(hit[4]); if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) { at = i; m = hit; break; } } }
+    if (at < 0) return null;
+    const [, eraRaw, year, month, day] = m;
+    const era = eraRaw && !/^(?:T|[A-Za-z])$/.test(eraRaw) && year ? eraRaw : '';
+    const junk = seg => !seg || /^\d+[ \t]*턴$/.test(seg) || /^T\d+$/i.test(seg) || /^[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+$/.test(seg) || !/[가-힣A-Za-z0-9]/.test(seg) || /^[🟥🟧🟨🟩🟦🟪⬛⬜🔴🟠🟡🟢🔵🟣⚫⚪]+$/u.test(seg);
+    const place = segs.slice(at + 1).map(seg => seg.trim()).find(seg => !junk(seg));
+    const usePlace = place && [...place].length <= 15 && !/[,，.。]/.test(place) ? place : '';
+    return `[${year ? `${era}${Number(year)}년 ` : ''}${Number(month)}월 ${Number(day)}일${usePlace ? ` · ${usePlace}` : ''}]`;
+  }
+  function comboBareDateHeading(line) {
+    const src = String(line || '');
+    if (/^[ \t]*[\[❴#*\-•]/.test(src) || [...src.trim()].length > 70 || /[.!?。]$/.test(src.trim())) return null;
+    const m = src.trim().match(/^((?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}[ \t]*년[ \t]*)?\d{1,2}[ \t]*월[ \t]*\d{1,2}[ \t]*일)[ \t]*((?:·|[-–—]|[|｜])[^\n]*)?$/);
+    if (!m) return null;
+    return `[${m[1].trim()}${m[2] ? ` ${m[2].trim()}` : ''}]`;
+  }
   function comboNormalizeDateHeadings(text) {
     const re = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*[\[❴{(]{0,2}[ \t]*(?:T\d+[ \t]*[｜|][ \t]*)?(?:([가-힣A-Za-z]{1,6})[ \t]*(?=\d{1,6}[ \t]*년))?(?:(\d{1,6})[ \t]*(?:년|[-./](?=\d{1,2}[-./]))[ \t]*)?(\d{1,2})[ \t]*[-./월][ \t]*(\d{1,2})[ \t]*일?([^\n]*?)[ \t]*[\]❵})]{0,2}[ \t]*(?:\*\*)?[ \t]*$/;
-    return String(text || '').split('\n').map(line => {
+    return String(text || '').split('\n').map(rawLine => {
+      let line = comboHudDateHeading(rawLine) ?? comboStripHeadingWeekday(rawLine);
+      const bare = comboBareDateHeading(line); if (bare) line = bare;
       if (/^[ \t]*\[(?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}년[ \t]*)?\d{1,2}월[ \t]*\d{1,2}일/.test(line) && !/^[ \t]*\[\[/.test(line)) return line; // 이미 맞는 형식
       if (!/^[ \t]*(?:#|\*\*|\[|❴)/.test(line)) return line;
       const m = line.match(re);
@@ -5115,7 +5147,7 @@ USER 캐릭터의 다음 항목은 직접 RP, USER의 명시적 서술 또는 �
       const mo = Number(month), da = Number(day);
       if (!(mo >= 1 && mo <= 12 && da >= 1 && da <= 31)) return line;
       let rest = String(restRaw || '').replace(/\*\*/g, '');
-      rest = rest.replace(/^[ \t]*\/[ \t]*[월화수목금토일]요일/, '').replace(/^[ \t]*\/[ \t]*\d{1,2}[:：]\d{2}/, '');
+      rest = rest.replace(/^[ \t]*[./]?[ \t]*\(?[월화수목금토일](?:요일)?\)?(?=$|[\s·\-–—|｜│\]\/])/, '').replace(/^[ \t]*\/?[ \t]*\d{1,2}[:：]\d{2}/, '').replace(/^[ \t]*\/[ \t]*[월화수목금토일]요일/, '').replace(/^[ \t]*\/[ \t]*\d{1,2}[:：]\d{2}/, '');
       const dot = rest.match(/^[ \t]*·[ \t]*([^\-–—|｜]+?)[ \t]*[-–—|｜][ \t]*(.+)$/);
       if (dot) return `[${year ? `${era || ''}${Number(year)}년 ` : ''}${mo}월 ${da}일 · ${dot[1].trim()} - ${dot[2].trim()}]`;
       const parts = rest.split(/[｜|]/).map(x => x.replace(/^[\s\-–—:·/]+|[\s\-–—:·/]+$/g, '').trim()).filter(x => x && !/^[🟥🟧🟨🟩🟦🟪⬛⬜🔴🟠🟡🟢🔵🟣⚫⚪]+$/u.test(x));
@@ -9897,6 +9929,15 @@ ${dialogueText}`;
       }catch(error){notify(`삭제 실패: ${error.message}`,'error',7000);deleteButton.disabled=false;}
     };
     try{await render();}catch(error){body.innerHTML=`<p>저장공간 확인 실패: ${esc(error.message)}</p>`;}
+  }
+  function comboShowFailedOutput(room,area){
+    const row=aiMemoryConfig(room).areas[area];if(!row?.failedOutput)return;
+    comboCleanupStyle();document.getElementById('rpcm-combo-cleanup-backdrop')?.remove();
+    const box=document.createElement('div');box.id='rpcm-combo-cleanup-backdrop';
+    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="실패한 응답"><header><div><h2>${esc(AI_MEMORY_AREAS[area]?.label||area)} · 실패한 응답</h2><p>${esc(row.error||'')}${row.failedOutputAt?` · ${esc(new Date(row.failedOutputAt).toLocaleString('ko-KR'))}`:''}</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body"><textarea readonly style="width:100%;min-height:50dvh;box-sizing:border-box;font:12px/1.55 ui-monospace,monospace;padding:10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);color:var(--wish-fg)">${esc(row.failedOutput)}</textarea></div><footer><button type="button" class="rpcm-btn" data-copy>복사</button><button type="button" class="rpcm-btn primary" data-close>닫기</button></footer></section>`;
+    const close=()=>box.remove();box.querySelectorAll('[data-close]').forEach(node=>node.onclick=close);box.onclick=event=>{if(event.target===box)close();};
+    box.querySelector('[data-copy]').onclick=async()=>{try{await navigator.clipboard.writeText(row.failedOutput);notify('복사했습니다.','success');}catch(_){const area=box.querySelector('textarea');area.focus();area.select();notify('길게 눌러 복사해 주세요.','info');}};
+    document.body.appendChild(box);
   }
   let comboCleanupStyled=false;
   function comboCleanupStyle(){
@@ -34683,6 +34724,11 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
       const small=node.querySelector('small');if(small)small.textContent=label;
       const button=node.querySelector('[data-ai-memory-review]');if(button)button.disabled=!row.draft;
       const applyToggle=node.querySelector('[data-ai-memory-auto-apply]');if(applyToggle)applyToggle.checked=row.autoApply;
+      const failedView=node.querySelector('[data-combo-failed-output]');
+      if(row.failedOutput&&row.status==='실패'&&!failedView){
+        const view=document.createElement('button');view.type='button';view.className='rpcm-btn secondary';view.dataset.comboFailedOutput=area;view.textContent='실패한 응답 보기';
+        view.onclick=()=>comboShowFailedOutput(room,area);node.querySelector('div')?.append(view);
+      }else if(!(row.failedOutput&&row.status==='실패')&&failedView)failedView.remove();
       const hasUndo=config.undo.some(entry=>entry.area===area),undo=node.querySelector('[data-ai-memory-undo]');
       if(hasUndo&&!undo){
         const action=document.createElement('button');action.type='button';action.className='rpcm-btn secondary';action.dataset.aiMemoryUndo=area;action.textContent='직전 적용 되돌리기';
@@ -35003,9 +35049,9 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
           const prepared=aiMemoryPrepare(room,key,draft,draft.output); // Parse and validate each independent draft.
           draft.noChange=aiMemoryIsNoChange(room,key,prepared);
           if(draft.noChange)prepared.candidate=structuredClone(room);
-          target.draft=draft;target.status='검토 대기';target.error='';target.autoApplyError='';target.failedEnd='';target.lastGeneratedAt=nowIso();target.lastUsage=draft.usage;
+          target.draft=draft;target.status='검토 대기';target.error='';target.autoApplyError='';target.failedEnd='';target.failedOutput='';target.lastGeneratedAt=nowIso();target.lastUsage=draft.usage;
           accepted.push(draft);
-        }catch(error){target.status='실패';target.error=String(error.message||error);target.failedEnd=String(turns.at(-1)?.key||'');rejected.push({area:key,error});}
+        }catch(error){target.status='실패';target.error=String(error.message||error);target.failedEnd=String(turns.at(-1)?.key||'');target.failedOutput=String(draft.output||result?.text||'').slice(0,30000);target.failedOutputAt=nowIso();rejected.push({area:key,error});}
       }
       await saveRoom(room);aiMemoryRefreshStatusUi(room);
       for(const draft of accepted){const current=aiMemoryConfig(room).areas[draft.area].draft;if(aiMemorySameDraft(current,draft)){if(draft.noChange){await aiMemoryCommitDraft(room,draft.area,current,{candidate:structuredClone(room),baseSnapshot:JSON.stringify(room)},false);aiMemoryRuntime.lastCounts.delete(String(room.chatId));}else await aiMemoryTryAutoApply(room,draft.area,current);}}
@@ -35082,7 +35128,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
         const row = aiMemoryConfig(room).areas[area]; if (!row.enabled) continue;
         if (row.draft) { if (row.autoApply) { try { if (await comboApplyDraft(room, area, row.draft)) break; } catch (error) { row.status = '자동 반영 보류 · 초안 검토'; row.autoApplyError = String(error?.message || error); comboNotifyOnce('apply:'+area, AI_MEMORY_AREAS[area].label + ' 자동 반영 보류 · ' + row.autoApplyError.slice(0, 100)); } } continue; }
         // 형식만 어긋난 실패(점검 보고만 옴·마커 누락)는 같은 구간을 한 번 더 자동 재시도합니다.
-        if (/점검 보고만으로는|WISH_PERSON_V1|결과 JSON을 읽을 수 없습니다|핵심 전환은 1,200자/.test(String(row.error || '')) && row.failedEnd === lastKey && !comboMem.retried.has(area + ':' + lastKey)) { comboMem.retried.add(area + ':' + lastKey); row.failedEnd = ''; }
+        if (/점검 보고만으로는|WISH_PERSON_V1|결과 JSON을 읽을 수 없습니다|핵심 전환은 1,200자|\[날짜-키워드\] 블록이 없습니다|첫 날짜 블록 앞에 설명문/.test(String(row.error || '')) && row.failedEnd === lastKey && !comboMem.retried.has(area + ':' + lastKey)) { comboMem.retried.add(area + ':' + lastKey); row.failedEnd = ''; }
         if (/원문·리롤·분기가 바뀌었습니다/.test(String(row.error || ''))) { row.error = ''; row.failedEnd = ''; if (row.status === '실패') row.status = '대기'; }
         let pending = 0; try { pending = aiMemoryPending(room, area, turns).count; } catch (error) { row.status = '시작점 확인 필요'; continue; }
         if (pending < row.interval) continue;
