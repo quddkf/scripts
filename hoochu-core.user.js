@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.29
+// @version      0.17.30.30
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -9826,6 +9826,78 @@ ${dialogueText}`;
   }
 
   // 후추코어: 일상 사실 인지 카드는 '이전 검토'로 보관하고, 불어난 '현재 의미·태도'를 지금 태도만 다시 씁니다.
+  // 후추코어: 저장된 RP 관리 — 방 목록·크기를 보고 골라서 삭제합니다(사이트 데이터 + 비상 보관본 + 의미 검색 색인).
+  function comboBytes(n){n=Number(n)||0;return n>=1048576?`${(n/1048576).toFixed(1)}MB`:n>=1024?`${Math.round(n/1024)}KB`:`${n}B`;}
+  function comboTextBytes(text){try{return new Blob([String(text||'')]).size;}catch(_){return String(text||'').length*2;}}
+  async function comboRescueIndex(){try{return JSON.parse(await GM_getValue(rescueKey('index'),'[]'))||[];}catch(_){return [];}}
+  async function comboRescueSizes(kind,id){
+    const [latest,previous]=await Promise.all([GM_getValue(rescueKey(kind,id),null),GM_getValue(rescueKey('previous-'+kind,id),null)]);
+    const size=value=>value==null?0:comboTextBytes(typeof value==='string'?value:JSON.stringify(value));
+    return size(latest)+size(previous);
+  }
+  async function comboPurgeRescue(kind,ids){
+    const wanted=new Set(ids.map(String));if(!wanted.size)return;
+    await flushRescueCopies();
+    rescueRuntime.queue=rescueRuntime.queue.catch(()=>{}).then(async()=>{
+      for(const id of wanted){await GM_deleteValue(rescueKey(kind,id));await GM_deleteValue(rescueKey('previous-'+kind,id));}
+      const rows=(await comboRescueIndex()).filter(row=>!(row.kind===kind&&wanted.has(String(row.id))));
+      await GM_setValue(rescueKey('index'),JSON.stringify(rows));
+    }).catch(error=>{rescueRuntime.error=error.message;});
+    await rescueRuntime.queue;
+  }
+  async function comboPurgeSemantic(roomIds){
+    try{
+      const db=await semanticOpenDb();
+      await new Promise((resolve,reject)=>{const tx=db.transaction('vectors','readwrite'),index=tx.objectStore('vectors').index('roomId');
+        for(const id of roomIds){const req=index.openCursor(IDBKeyRange.only(String(id)));req.onsuccess=()=>{const cursor=req.result;if(cursor){cursor.delete();cursor.continue();}};}
+        tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});
+    }catch(_){/* 색인은 다시 만들 수 있는 파생 자료라 실패해도 진행합니다. */}
+  }
+  function comboRoomTopFields(room){
+    return Object.entries(room||{}).map(([key,value])=>[key,comboTextBytes(JSON.stringify(value)??'')]).sort((a,b)=>b[1]-a[1]).slice(0,3).filter(([,n])=>n>2048).map(([key,n])=>`${key} ${comboBytes(n)}`).join(' · ');
+  }
+  async function comboOpenRoomManager(){
+    comboCleanupStyle();
+    document.getElementById('rpcm-combo-rooms-backdrop')?.remove();
+    const box=document.createElement('div');box.id='rpcm-combo-rooms-backdrop';
+    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="저장된 RP 관리"><header><div><h2>저장된 RP 관리</h2><p>체크한 RP의 후추코어 자료를 지웁니다. 크랙 채팅 자체는 지워지지 않습니다. 지우기 전에 선택한 RP만 담은 백업 JSON을 먼저 내려받습니다.</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body" data-body><p>저장공간 확인 중…</p></div><footer><button type="button" class="rpcm-btn" data-orphans hidden></button><span class="rpcm-combo-grow"></span><button type="button" class="rpcm-btn" data-close>닫기</button><button type="button" class="rpcm-btn primary" data-delete disabled>선택한 RP 삭제</button></footer></section>`;
+    const close=()=>box.remove();box.querySelectorAll('[data-close]').forEach(node=>node.onclick=close);box.onclick=event=>{if(event.target===box)close();};
+    document.body.appendChild(box);
+    const body=box.querySelector('[data-body]'),deleteButton=box.querySelector('[data-delete]'),orphanButton=box.querySelector('[data-orphans]');
+    const currentId=String(state.currentRoom?.chatId||'');
+    let rooms=[];
+    const render=async()=>{
+      await flushRescueCopies().catch(()=>{});
+      rooms=await getAllRooms();
+      const index=await comboRescueIndex(),estimate=await navigator.storage?.estimate?.().catch(()=>null);
+      const rows=await Promise.all(rooms.map(async room=>{const id=String(room.chatId);return {room,id,label:String(room.label||room.title||room.name||id),site:comboTextBytes(JSON.stringify(room)),rescue:await comboRescueSizes('room',id),updated:String(room.updatedAt||''),top:comboRoomTopFields(room)};}));
+      rows.sort((a,b)=>(b.site+b.rescue)-(a.site+a.rescue));
+      const orphanIds=index.filter(row=>row.kind==='room'&&row.deletedAt).map(row=>String(row.id));
+      const orphanSize=(await Promise.all(orphanIds.map(id=>comboRescueSizes('room',id)))).reduce((a,b)=>a+b,0);
+      const totalSite=rows.reduce((a,r)=>a+r.site,0),totalRescue=rows.reduce((a,r)=>a+r.rescue,0)+orphanSize;
+      body.innerHTML=`<p class="m3-muted">RP ${rows.length}개 · 사이트 저장소 ${comboBytes(totalSite)} · 비상 보관본(템퍼몽키) ${comboBytes(totalRescue)}${estimate?.usage?` · 사이트 전체 사용량 ${comboBytes(estimate.usage)}`:''}</p>
+        ${rows.map(row=>`<label class="rpcm-combo-cleanup-row${row.id===currentId?' is-current':''}"><input type="checkbox" data-room="${esc(row.id)}"${row.id===currentId?' disabled':''}><span><b>${esc(row.label)}</b>${row.id===currentId?' <small>(지금 열린 방 · 여기서는 삭제 불가)</small>':''}<br><small>사이트 ${comboBytes(row.site)} · 비상 보관본 ${comboBytes(row.rescue)}${row.updated?` · 수정 ${esc(new Date(row.updated).toLocaleString('ko-KR'))}`:''}${row.top?`<br>큰 항목: ${esc(row.top)}`:''}</small></span></label>`).join('')||'<p>저장된 RP가 없습니다.</p>'}`;
+      orphanButton.hidden=!orphanIds.length;orphanButton.textContent=`삭제된 방 보관본 비우기 (${orphanIds.length}개 · ${comboBytes(orphanSize)})`;
+      orphanButton.onclick=async()=>{if(!confirm(`이미 삭제한 방의 비상 보관본 ${orphanIds.length}개를 지울까요? 이 보관본으로는 더 이상 복구할 수 없습니다.`))return;orphanButton.disabled=true;try{await comboPurgeRescue('room',orphanIds);notify('삭제된 방의 비상 보관본을 비웠습니다.','success');await render();}catch(error){notify(`보관본 정리 실패: ${error.message}`,'error',6500);}finally{orphanButton.disabled=false;}};
+      const sync=()=>{const n=body.querySelectorAll('[data-room]:checked').length;deleteButton.disabled=!n;deleteButton.textContent=n?`선택한 RP ${n}개 삭제`:'선택한 RP 삭제';};
+      body.querySelectorAll('[data-room]').forEach(node=>node.onchange=sync);sync();
+    };
+    deleteButton.onclick=async()=>{
+      const ids=[...body.querySelectorAll('[data-room]:checked')].map(node=>node.dataset.room).filter(id=>id&&id!==currentId);
+      const picked=rooms.filter(room=>ids.includes(String(room.chatId)));if(!picked.length)return;
+      if(!confirm(`RP ${picked.length}개의 후추코어 자료(사이트 데이터·비상 보관본·검색 색인)를 지울까요?\n먼저 이 RP들만 담은 백업 JSON을 내려받습니다.`))return;
+      deleteButton.disabled=true;
+      try{
+        downloadText(JSON.stringify({_rpContextManagerBackup:true,version:APP.version,exportedAt:nowIso(),rooms:picked,characterLibraries:[]},null,2),`후추코어_삭제전_백업_${new Date().toISOString().slice(0,10)}.json`);
+        for(const room of picked){await clearCurrentRoom(room.chatId);}
+        await comboPurgeRescue('room',picked.map(room=>room.chatId));
+        await comboPurgeSemantic(picked.map(room=>room.chatId));
+        notify(`RP ${picked.length}개 삭제 완료 · 백업 JSON을 받아 두었습니다.`,'success',6000);
+        await render();
+      }catch(error){notify(`삭제 실패: ${error.message}`,'error',7000);deleteButton.disabled=false;}
+    };
+    try{await render();}catch(error){body.innerHTML=`<p>저장공간 확인 실패: ${esc(error.message)}</p>`;}
+  }
   let comboCleanupStyled=false;
   function comboCleanupStyle(){
     if(comboCleanupStyled)return;comboCleanupStyled=true;
@@ -9838,7 +9910,18 @@ ${dialogueText}`;
 #rpcm-combo-cleanup-backdrop .rpcm-combo-cleanup-row{display:flex;gap:9px;align-items:flex-start;padding:8px 10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);font-size:13px;line-height:1.55}
 #rpcm-combo-cleanup-backdrop .rpcm-combo-cleanup-row input{margin-top:3px;flex:0 0 auto}
 #rpcm-combo-cleanup-backdrop footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--wish-line)}
-#rpcm-modal .rpcm-combo-knowledge-mode{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px 0 10px}`);
+#rpcm-modal .rpcm-combo-knowledge-mode{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px 0 10px}
+#rpcm-combo-rooms-backdrop{position:fixed;inset:0;z-index:2147483606;background:var(--wish-scrim,#0008);display:grid;place-items:center;padding:16px}
+#rpcm-combo-rooms-backdrop .rpcm-update-dialog{width:min(620px,96vw);max-height:min(88dvh,var(--rpcm-vvh,88dvh));display:flex;flex-direction:column;background:var(--wish-surface,var(--wish-card));border:1px solid var(--wish-line);border-radius:16px;overflow:hidden}
+#rpcm-combo-rooms-backdrop header{padding:16px;display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid var(--wish-line)}
+#rpcm-combo-rooms-backdrop header h2{font-size:17px;margin:0 0 5px}#rpcm-combo-rooms-backdrop header p{font-size:12px;line-height:1.6;margin:0}
+#rpcm-combo-rooms-backdrop .rpcm-combo-cleanup-body{padding:12px 16px;overflow:auto;display:grid;gap:6px}
+#rpcm-combo-rooms-backdrop h3{font-size:14px;margin:10px 0 4px}
+#rpcm-combo-rooms-backdrop .rpcm-combo-cleanup-row{display:flex;gap:9px;align-items:flex-start;padding:8px 10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);font-size:13px;line-height:1.55}
+#rpcm-combo-rooms-backdrop .rpcm-combo-cleanup-row input{margin-top:3px;flex:0 0 auto}
+#rpcm-combo-rooms-backdrop footer{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--wish-line)}
+
+#rpcm-combo-rooms-backdrop footer{align-items:center;flex-wrap:wrap}#rpcm-combo-rooms-backdrop .rpcm-combo-grow{flex:1}#rpcm-combo-rooms-backdrop .is-current{opacity:.65}#rpcm-combo-rooms-backdrop small{color:var(--wish-fg-2,inherit)}`);
   }
   async function comboKnowledgeCleanup(room,overlay,button){
     if(aiMemoryRuntime.busy){notify('AI 기억정리가 실행 중입니다. 끝난 뒤 다시 눌러 주세요.','warn');return;}
@@ -32861,7 +32944,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     if (tools) {
       const sections = [
         ['주입 확인', '현재 주입 후보와 원문을 확인합니다.', ['rpcm-preview-btn', 'rpcm-save']],
-        ['자료 이동', '현재 방 복사본을 만들거나 전체 데이터를 백업하고 복원합니다.', ['rpcm-room-transfer-backup', 'rpcm-backup', 'rpcm-import', 'rpcm-storage-recovery']],
+        ['자료 이동', '현재 방 복사본을 만들거나 전체 데이터를 백업하고 복원합니다.', ['rpcm-room-transfer-backup', 'rpcm-backup', 'rpcm-import', 'rpcm-storage-recovery', 'rpcm-combo-rooms']],
         ['초기화', '선택한 영역의 내용·기준점·대기 초안을 함께 초기화할 수 있습니다.', ['rpcm-reset-area', 'rpcm-reset']],
       ];
       for (const [title, description, buttonIds] of sections) {
@@ -35800,6 +35883,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
               <button class="rpcm-mini" id="rpcm-room-transfer-backup">현재 방 복사용 JSON</button>
               <button class="rpcm-mini" id="rpcm-backup">전체 백업 JSON</button>
               <button class="rpcm-mini" id="rpcm-storage-recovery">저장소 점검·복구</button>
+              <button class="rpcm-mini" id="rpcm-combo-rooms">저장된 RP 관리</button>
               <button class="rpcm-mini" id="rpcm-import">백업 불러오기</button>
               <button class="rpcm-mini" id="rpcm-reset-area">영역별 초기화</button>
               <button class="rpcm-mini" id="rpcm-reset">현재 RP 데이터 전체 초기화</button>
@@ -38050,6 +38134,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     };
 
     overlay.querySelector('#rpcm-storage-recovery')?.addEventListener('click',openStorageRecovery);
+    overlay.querySelector('#rpcm-combo-rooms')?.addEventListener('click',()=>comboOpenRoomManager().catch(error=>notify(`저장된 RP 관리 열기 실패: ${error.message}`,'error',6500)));
     overlay.querySelector('#rpcm-backup').onclick = async () => {
       readModalIntoRoom();
       await saveRoom(room);
