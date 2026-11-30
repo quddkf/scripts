@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.35
+// @version      0.17.30.36
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -6903,18 +6903,22 @@ ${dialogueText}`;
 
   function savePendingBackup(chatId, pending, restored = false) {
     if (!restored && loadPendingBackup(chatId)?.carrierRestoreRequired && !pending?.carrierRestoreRequired) return;
-    try { localStorage.setItem(pendingBackupKey(chatId), JSON.stringify(pending)); } catch (_) {}
+    // 후추코어: 임시 백업은 사이트 localStorage(약 5MB) 대신 템퍼몽키 저장공간에 둡니다.
+    try { GM_setValue(pendingBackupKey(chatId), JSON.stringify(pending)); try { localStorage.removeItem(pendingBackupKey(chatId)); } catch (_) {} }
+    catch (_) { try { localStorage.setItem(pendingBackupKey(chatId), JSON.stringify(pending)); } catch (__) {} }
   }
 
   function loadPendingBackup(chatId) {
     try {
-      const raw = localStorage.getItem(pendingBackupKey(chatId));
-      return raw ? JSON.parse(raw) : null;
+      let raw = null; try { raw = GM_getValue(pendingBackupKey(chatId), null); } catch (_) {}
+      if (!raw) { raw = localStorage.getItem(pendingBackupKey(chatId)); if (raw) { try { GM_setValue(pendingBackupKey(chatId), raw); localStorage.removeItem(pendingBackupKey(chatId)); } catch (_) {} } }
+      return raw ? (typeof raw === 'string' ? JSON.parse(raw) : raw) : null;
     } catch (_) { return null; }
   }
 
   function clearPendingBackup(chatId) {
     if (loadPendingBackup(chatId)?.carrierRestoreRequired) throw new Error('AI 원문 복원 확인 전이므로 복구 백업을 유지합니다.');
+    try { GM_deleteValue(pendingBackupKey(chatId)); } catch (_) {}
     try { localStorage.removeItem(pendingBackupKey(chatId)); } catch (_) {}
   }
 
@@ -9956,11 +9960,15 @@ ${dialogueText}`;
       const name=comboLsGroup(key),row=groups.get(name)||{name,owner:comboLsOwner(key),count:0,bytes:0};row.count++;row.bytes+=bytes;groups.set(name,row);}
     return {total,count,groups:[...groups.values()].sort((a,b)=>b.bytes-a.bytes)};
   }
+  // 후추코어: iPhone Safari가 백그라운드에서 데이터베이스 연결을 끊으면 다시 연결합니다.
+  var comboDbClosed=false,comboDbReopening=null;
   async function comboEnsureDb(){
-    try{if(state.db){state.db.transaction(APP.storeName,'readonly');return state.db;}}catch(_){}
-    try{state.db?.close?.();}catch(_){}
-    state.db=await openDb();return state.db;
+    if(comboDbReopening)return comboDbReopening;
+    try{if(state.db&&!comboDbClosed){state.db.transaction(APP.storeName,'readonly');return state.db;}}catch(_){}
+    comboDbReopening=(async()=>{try{state.db?.close?.();}catch(_){}comboDbClosed=false;state.db=await openDb();console.info('[후추코어] 데이터베이스 다시 연결');return state.db;})().finally(()=>{comboDbReopening=null;});
+    return comboDbReopening;
   }
+  try{document.addEventListener('visibilitychange',()=>{if(!document.hidden)comboEnsureDb().catch(()=>{});});window.addEventListener('pageshow',()=>comboEnsureDb().catch(()=>{}));window.addEventListener('focus',()=>comboEnsureDb().catch(()=>{}));}catch(_){}
   async function comboLsCleanupPlan(){
     // 방 목록을 못 읽어도(데이터베이스 연결 문제) 방 정보가 필요 없는 항목은 정리합니다.
     let rooms=null;comboLsCleanupPlan.lastError='';
@@ -10038,11 +10046,16 @@ ${dialogueText}`;
     };
     try{await render();}catch(error){body.innerHTML=`<p>저장공간 확인 실패: ${esc(error.message)}</p>`;}
   }
+  document.addEventListener('click',event=>{const target=event.target?.closest?.('[data-combo-ltm-failed]');if(!target)return;event.preventDefault();event.stopPropagation();const room=state.currentRoom;if(!room)return;const n=longTermState(room).nativeAuto;comboShowFailedText('장기기억 · 실패한 응답',`${n.error||''}${n.failedFinish?` · 종료 사유 ${n.failedFinish}`:''}`,n.failedOutputAt,n.failedOutput);},true);
   function comboShowFailedOutput(room,area){
     const row=aiMemoryConfig(room).areas[area];if(!row?.failedOutput)return;
+    return comboShowFailedText(`${AI_MEMORY_AREAS[area]?.label||area} · 실패한 응답`,row.error,row.failedOutputAt,row.failedOutput);
+  }
+  function comboShowFailedText(title,errorText,at,text){
+    if(!text)return;const row={error:errorText,failedOutputAt:at,failedOutput:text};
     comboCleanupStyle();document.getElementById('rpcm-combo-cleanup-backdrop')?.remove();
     const box=document.createElement('div');box.id='rpcm-combo-cleanup-backdrop';
-    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="실패한 응답"><header><div><h2>${esc(AI_MEMORY_AREAS[area]?.label||area)} · 실패한 응답</h2><p>${esc(row.error||'')}${row.failedOutputAt?` · ${esc(new Date(row.failedOutputAt).toLocaleString('ko-KR'))}`:''}</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body"><textarea readonly style="width:100%;min-height:50dvh;box-sizing:border-box;font:12px/1.55 ui-monospace,monospace;padding:10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);color:var(--wish-fg)">${esc(row.failedOutput)}</textarea></div><footer><button type="button" class="rpcm-btn" data-copy>복사</button><button type="button" class="rpcm-btn primary" data-close>닫기</button></footer></section>`;
+    box.innerHTML=`<section class="rpcm-update-dialog" role="dialog" aria-modal="true" aria-label="실패한 응답"><header><div><h2>${esc(title)}</h2><p>${esc(row.error||'')}${row.failedOutputAt?` · ${esc(new Date(row.failedOutputAt).toLocaleString('ko-KR'))}`:''}</p></div><button type="button" data-close aria-label="닫기">${rpcmUiIcon('close')}</button></header><div class="rpcm-combo-cleanup-body"><textarea readonly style="width:100%;min-height:50dvh;box-sizing:border-box;font:12px/1.55 ui-monospace,monospace;padding:10px;border:1px solid var(--wish-line);border-radius:10px;background:var(--wish-card);color:var(--wish-fg)">${esc(row.failedOutput)}</textarea></div><footer><button type="button" class="rpcm-btn" data-copy>복사</button><button type="button" class="rpcm-btn primary" data-close>닫기</button></footer></section>`;
     const close=()=>box.remove();box.querySelectorAll('[data-close]').forEach(node=>node.onclick=close);box.onclick=event=>{if(event.target===box)close();};
     box.querySelector('[data-copy]').onclick=async()=>{try{await navigator.clipboard.writeText(row.failedOutput);notify('복사했습니다.','success');}catch(_){const area=box.querySelector('textarea');area.focus();area.select();notify('길게 눌러 복사해 주세요.','info');}};
     document.body.appendChild(box);
@@ -14546,14 +14559,15 @@ ${dialogueText}`;
           db.createObjectStore(APP.libraryStoreName, { keyPath: 'scopeId' });
         }
       };
-      req.onsuccess = () => {const db=req.result;db.onversionchange=()=>{db.close();notify('저장소가 다른 탭에서 변경되었습니다. 새로고침 후 다시 저장하세요.','warn',8000);};resolve(db);};
+      req.onsuccess = () => {const db=req.result;db.onclose=()=>{comboDbClosed=true;};db.onversionchange=()=>{db.close();notify('저장소가 다른 탭에서 변경되었습니다. 새로고침 후 다시 저장하세요.','warn',8000);};resolve(db);};
       req.onblocked=()=>notify('다른 RP Manager 탭이 저장소를 사용 중입니다. 다른 탭을 닫고 다시 시도하세요.','warn',8000);
       req.onerror = () => reject(req.error);
     });
   }
 
-  function dbTx(mode, fn) {
-    return new Promise((resolve, reject) => {
+  async function dbTx(mode, fn) {
+    await comboEnsureDb();
+    await comboEnsureDb();return new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.storeName, mode);
       const store = tx.objectStore(APP.storeName);
       let result;
@@ -14570,6 +14584,7 @@ ${dialogueText}`;
   }
 
   async function getRoom(chatId, apiChatId = null) {
+    await comboEnsureDb();
     const room = await new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.storeName, 'readonly');
       const req = tx.objectStore(APP.storeName).get(chatId);
@@ -15082,7 +15097,7 @@ ${dialogueText}`;
       const stampedEdits=await stampManualExplicitEdits(room);
       let committedRoom=null,writtenLocal=null,storedForTrace=null,staleReason='';
       const priorRevision=Number(room._rpcmRevision||0),priorSnapshot=rpcmRoomClone(room),startedAt=nowIso();
-      await new Promise((resolve,reject)=>{
+      await comboEnsureDb();await new Promise((resolve,reject)=>{
         const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),get=store.get(room.chatId);
         let abortedForStale=false,validationError=null;
         get.onsuccess=()=>{
@@ -15121,7 +15136,7 @@ ${dialogueText}`;
   }
 
   async function getAllRooms() {
-    return new Promise((resolve, reject) => {
+    await comboEnsureDb();return new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.storeName, 'readonly');
       const req = tx.objectStore(APP.storeName).getAll();
       req.onsuccess = () => wishResolveStorageRecord(req, [], resolve, reject);
@@ -15130,7 +15145,7 @@ ${dialogueText}`;
   }
 
   async function clearCurrentRoom(chatId) {
-    await new Promise((resolve, reject) => {
+    await comboEnsureDb();await new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.storeName, 'readwrite');
       const req = tx.objectStore(APP.storeName).delete(chatId);
       req.onerror = () => tx.abort();
@@ -15143,7 +15158,7 @@ ${dialogueText}`;
 
   async function getCharacterLibrary(scopeId) {
     if (!scopeId) return null;
-    return new Promise((resolve, reject) => {
+    await comboEnsureDb();return new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.libraryStoreName, 'readonly');
       const req = tx.objectStore(APP.libraryStoreName).get(scopeId);
       req.onsuccess = () => wishResolveStorageRecord(req, null, resolve, reject);
@@ -15154,7 +15169,7 @@ ${dialogueText}`;
   async function saveCharacterLibrary(library) {
     if (!library?.scopeId) throw new Error('설정집 식별자를 찾지 못했습니다.');
     library.updatedAt = nowIso();
-    await new Promise((resolve, reject) => {
+    await comboEnsureDb();await new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.libraryStoreName, 'readwrite');
       const req = tx.objectStore(APP.libraryStoreName).put(library);
       req.onerror = () => tx.abort();
@@ -15170,7 +15185,7 @@ ${dialogueText}`;
   async function deleteStoredLibrary(scopeId) {
     const id = String(scopeId || '');
     if (!id) throw new Error('삭제할 설정집 식별자를 찾지 못했습니다.');
-    await new Promise((resolve, reject) => {
+    await comboEnsureDb();await new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.libraryStoreName, 'readwrite');
       const req = tx.objectStore(APP.libraryStoreName).delete(id);
       req.onerror = () => tx.abort();
@@ -15198,7 +15213,7 @@ ${dialogueText}`;
   }
 
   async function getAllCharacterLibraries() {
-    return new Promise((resolve, reject) => {
+    await comboEnsureDb();return new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.libraryStoreName, 'readonly');
       const req = tx.objectStore(APP.libraryStoreName).getAll();
       req.onsuccess = () => wishResolveStorageRecord(req, [], resolve, reject);
@@ -27218,7 +27233,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
       for(const task of selected)await stampVerifiedResult(candidate,task,'integrated-continue',{jobId:job.jobId,sourceHash:job.sourceHash,startKey:job.drafts[task].startMessageId,endKey:job.drafts[task].endMessageId});
       downloadText(JSON.stringify({_rpContextManagerBackup:true,version:APP.version,exportedAt:nowIso(),rooms:[structuredClone(room)],characterLibraries:[]},null,2),'RP_통합이어갱신_적용전_백업.json');
       manualUpdateRuntime.commits.add(key);manualUpdateRuntime.commitLocks.set(key,new Promise(resolve=>{release=resolve;}));
-      await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),get=store.get(key);get.onsuccess=()=>{if(JSON.stringify(get.result)!==prepared.baseSnapshot||JSON.stringify(room)!==prepared.baseSnapshot){tx.abort();return;}candidate._rpcmRevision=Number(stored._rpcmRevision||0)+1;candidate.updatedAt=nowIso();store.put(candidate);};get.onerror=()=>tx.abort();tx.oncomplete=()=>{localCommitted=true;traceRoomWrite(candidate,'integrated-continue','committed',stored._rpcmRevision,candidate._rpcmRevision,'',{before:stored});resolve();};tx.onabort=()=>reject(tx.error||new Error('저장본 변경 또는 저장 실패 · 적용하지 않았습니다.'));tx.onerror=()=>reject(tx.error||new Error('저장 실패'));});
+      await comboEnsureDb();await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),get=store.get(key);get.onsuccess=()=>{if(JSON.stringify(get.result)!==prepared.baseSnapshot||JSON.stringify(room)!==prepared.baseSnapshot){tx.abort();return;}candidate._rpcmRevision=Number(stored._rpcmRevision||0)+1;candidate.updatedAt=nowIso();store.put(candidate);};get.onerror=()=>tx.abort();tx.oncomplete=()=>{localCommitted=true;traceRoomWrite(candidate,'integrated-continue','committed',stored._rpcmRevision,candidate._rpcmRevision,'',{before:stored});resolve();};tx.onabort=()=>reject(tx.error||new Error('저장본 변경 또는 저장 실패 · 적용하지 않았습니다.'));tx.onerror=()=>reject(tx.error||new Error('저장 실패'));});
       const saved=await readManualStoredRoom(room);if(JSON.stringify(saved)!==JSON.stringify(candidate))throw new Error('로컬 저장본 확인 실패');
       const verified=await finalizeStoredResultReceipts(room,saved,[...selected],'integrated-continue');rpcmReplaceRoomObject(room,verified);rpcmRememberRoomBaseline(room);
       manualUpdateRuntime.commitLocks.delete(key);release?.();manualUpdateRuntime.counts.delete(key);manualRestoreDrafts(room);updateSaveStatusUi('saved');
@@ -27373,7 +27388,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
   async function areaResetWrite(room,preview,build) {
     const snapshot=preview.storedSnapshot,base=preview.baseSnapshot;
     let candidate;
-    await new Promise((resolve,reject)=>{
+    await comboEnsureDb();await new Promise((resolve,reject)=>{
       const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);
       let reason='초기화 저장이 취소됐습니다.';
       request.onsuccess=()=>{
@@ -28280,7 +28295,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
 
 
   async function readManualStoredRoom(room) {
-    return new Promise((resolve, reject) => {
+    await comboEnsureDb();return new Promise((resolve, reject) => {
       const tx = state.db.transaction(APP.storeName, 'readonly');
       const req = tx.objectStore(APP.storeName).get(room.chatId);
       req.onsuccess = () => wishResolveStorageRecord(req, null, resolve, reject);
@@ -28310,7 +28325,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
       if(!receipt||receipt.resultHash!==await longTermHash(manualTaskStoredPayload(stored,task))||JSON.stringify(receipt.checkpoint)!==JSON.stringify(manualCheckpointForTask(stored,task)))throw new Error('저장 결과·체크포인트가 예상값과 다릅니다. 검증 완료로 표시하지 않았습니다.');
       receipt.verified=true;receipt.persistedResultHash=receipt.resultHash;
     }
-    await new Promise((resolve,reject)=>{
+    await comboEnsureDb();await new Promise((resolve,reject)=>{
       const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);
       request.onsuccess=()=>{
         if(JSON.stringify(request.result||null)!==snapshot){traceRoomWrite(candidate,writer+'-receipt','stale-rejected',stored._rpcmRevision,request.result?._rpcmRevision,'',{startedAt,before:request.result||{}});tx.abort();return;}
@@ -28448,7 +28463,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
     const writeStartedAt=nowIso();
     try {
       onProgress('로컬 저장 중…');
-      await new Promise((resolve, reject) => {
+      await comboEnsureDb();await new Promise((resolve, reject) => {
         const tx = state.db.transaction(APP.storeName, 'readwrite');
         const store = tx.objectStore(APP.storeName);
         const get = store.get(room.chatId);
@@ -28480,7 +28495,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
         verifiedCandidate.manualApplyReceipts[task].verified=true;
         verifiedCandidate.manualApplyReceipts[task].persistedResultHash=resultHash;
         if((!draft.recovery||draft.recoveryJobId)&&verifiedCandidate.manualPendingJobs?.[task])verifiedCandidate.manualPendingJobs[task]={...verifiedCandidate.manualPendingJobs[task],status:'applied',draft:null,resultInputs:null,appliedAt:nowIso()};
-        await new Promise((resolve,reject)=>{
+        await comboEnsureDb();await new Promise((resolve,reject)=>{
           const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);
           request.onsuccess=()=>{if(JSON.stringify(request.result||null)!==verifiedSnapshot){traceRoomWrite(verifiedCandidate,'manual-receipt:'+task,'stale-rejected',readback._rpcmRevision,request.result?._rpcmRevision,resultHash,{startedAt:writeStartedAt,before:request.result||{}});tx.abort();return;}verifiedCandidate._rpcmRevision=Number(request.result?._rpcmRevision||0)+1;store.put(verifiedCandidate);};
           request.onerror=()=>tx.abort();tx.oncomplete=()=>{traceRoomWrite(verifiedCandidate,'manual-receipt:'+task,'committed',readback._rpcmRevision,verifiedCandidate._rpcmRevision,resultHash,{startedAt:writeStartedAt,before:readback});resolve();};tx.onabort=()=>reject(new Error('readback 이후 저장본이 바뀌어 검증 기록을 확정하지 않았습니다. 결과를 다시 확인해 주세요.'));tx.onerror=()=>reject(tx.error||new Error('검증 기록 저장 실패'));
@@ -30043,7 +30058,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
       downloadText(JSON.stringify(backup,null,2),`RP_매니저_전체재구축_적용전_${new Date().toISOString().slice(0,10)}.json`);
       manualUpdateRuntime.commitLocks.set(roomKey,lock);
       const writeStartedAt=nowIso();
-      await new Promise((resolve,reject) => {
+      await comboEnsureDb();await new Promise((resolve,reject) => {
         const tx = state.db.transaction(APP.storeName,'readwrite');
         const store = tx.objectStore(APP.storeName);
         const get = store.get(room.chatId);
@@ -31055,7 +31070,7 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
       if(!repaired)return await longTermNativeSource(room,true);
     }
     const settled=settledAutomaticTurns(all),end=Math.max(anchor+1,settled.length-n.excludeRecentTurns);
-    const available=settled.slice(anchor+1,end),turns=available.slice(0,Math.min(Number(n.readTurns)||COMBO_LTM_TURNS_PER_RUN,COMBO_LTM_TURNS_PER_RUN));
+    const available=settled.slice(anchor+1,end),turns=available.slice(0,Math.min(Number(n.readTurns)||COMBO_LTM_TURNS_PER_RUN,n.comboShrink?Math.ceil(COMBO_LTM_TURNS_PER_RUN/2):COMBO_LTM_TURNS_PER_RUN));
     return {turns,pendingCount:Math.max(0,settled.length-anchor-1),availableCount:available.length,stamp:turns.length?{nativeScopeSource:true,roomId:String(room.chatId),chatId:String(apiChatIdOf(room)),scopeHash:longTermNativeScopeHash(room),anchorKey:key,anchorHash:hash,firstKey:String(turns[0].key),lastKey:String(turns.at(-1).key),sourceTurns:turns.map(t=>[String(t.key),String(t.text)]),memoHash:simpleHash(userCanonMemoBlock(room)),guideHash:longTermGuideHash(room,'native')}:null};
   }
   function longTermManagedSequence(room,inventory){
@@ -31075,12 +31090,20 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
   }
   // 후추코어: 자동 장기기억은 한 번에 크랙 슬롯 8개·원문 10턴까지만 보내고 나머지는 다음 실행으로 넘깁니다.
   const COMBO_LTM_TURNS_PER_RUN=10,COMBO_LTM_SLOTS_PER_RUN=8;
-  function comboLtmBatch(candidates){
+  function comboParseJsonLoose(text){
+    const src=String(text||'').replace(/^\uFEFF/,'').trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```\s*$/,'').trim();
+    try{return JSON.parse(src);}catch(_){}
+    const a=src.indexOf('{'),b=src.lastIndexOf('}');
+    if(a<0||b<=a)throw new Error('JSON 없음');
+    return JSON.parse(src.slice(a,b+1));
+  }
+  function comboLtmBatch(candidates,room=null){
     const rows=candidates.map((item,index)=>({item,index,time:Date.parse(item?.createdAt||item?.created_at||item?.createdDate||'')}));
     const dated=rows.every(row=>Number.isFinite(row.time));
     // 날짜가 없으면 크랙 목록 순서(최신이 앞)를 기준으로 뒤쪽을 오래된 것으로 봅니다.
     const oldest=dated?[...rows].sort((a,b)=>a.time-b.time||b.index-a.index):[...rows].reverse();
-    const keep=new Set(oldest.slice(0,COMBO_LTM_SLOTS_PER_RUN).map(row=>row.item));
+    const shrink=room?longTermState(room).nativeAuto.comboShrink===true:false;
+    const keep=new Set(oldest.slice(0,shrink?Math.ceil(COMBO_LTM_SLOTS_PER_RUN/2):COMBO_LTM_SLOTS_PER_RUN).map(row=>row.item));
     return candidates.filter(item=>keep.has(item));
   }
   function longTermNativeCandidates(room,inventory) {
@@ -31204,7 +31227,11 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
     if(nativePrompt.length>AI_SUMMARY_MAX_INPUT_CHARS)throw new Error('장기기억 지침과 원문이 입력 안전 크기를 넘습니다. 읽을 대화 수를 줄여 주세요.');
     const response=await longTermCall(room,'native',nativePrompt,'longTermNative');
     if(rpStamp)await longTermAssertNativeSource(room,rpStamp);
-    let result;try{result=JSON.parse(String(response.text).replace(/^```json\s*/i,'').replace(/```$/,'').trim());}catch(_){throw new Error('native 정리 JSON을 읽지 못했습니다.');}
+    let result;try{result=comboParseJsonLoose(response.text);native.failedOutput='';native.comboShrink=false;}catch(_){
+      // 후추코어: 실패한 응답을 남기고, 출력이 잘렸으면 다음 실행은 양을 절반으로 줄입니다.
+      const truncated=/MAX_TOKENS|LENGTH|TOKEN_LIMIT|INCOMPLETE/i.test(String(response.finishReason||''));
+      native.failedOutput=String(response.text||'').slice(0,30000);native.failedOutputAt=nowIso();native.failedFinish=String(response.finishReason||'');native.comboShrink=truncated;
+      throw new Error(truncated?'native 정리 JSON을 읽지 못했습니다. AI 출력이 한도에서 잘렸습니다. 다음 실행은 슬롯 4개·원문 5턴으로 줄여 다시 시도합니다.':'native 정리 JSON을 읽지 못했습니다.');}
     if(result.decision==='WAIT_FOR_SLOT'||(result.decision==='WAIT'&&rpStamp))return {decision:'WAIT_FOR_SLOT',status:'요약할 슬롯 대기 중 · 원본과 새 대화 유지',usage:response.usage};
     if(result.decision==='WAIT'){
       if(overCap)throw new Error('AI가 핵심 사실을 보존하며 슬롯 제한까지 압축하지 못했습니다. 원본을 유지합니다. 최대 슬롯을 늘리거나 수동 정리해 주세요.');
@@ -31341,7 +31368,7 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
       if(!overCap&&!midMerge){const source=await longTermNativeSource(room);native.pendingTurns=source.pendingCount;
         if(!source.turns.length||(!force&&source.pendingCount<native.intervalTurns)){native.status=force?`실행 보류 · 확정된 새 대화가 없습니다 (최근 ${native.excludeRecentTurns}턴 제외 설정 확인)`:`다음 실행까지 ${Math.max(0,native.intervalTurns-source.pendingCount)}대화턴 · 확정 대화 ${source.availableCount}턴`;native.error='';await saveRoom(room);return;}}
 
-      const batch=comboLtmBatch(candidates);
+      const batch=comboLtmBatch(candidates,room);
       native.status=batch.length<candidates.length?`새·변경 native ${candidates.length}개 중 오래된 ${batch.length}개 분석 중`:`새·변경 native ${candidates.length}개 분석 중`;await saveRoom(room);
       // A first-stage draft owns fresh containers until its RP result is saved.
       if(longTermManualWaiting(room)||longTermState(room).firstStage.autoDraft||longTermState(room).firstStage.pendingApply){native.status='1차 결과 저장 대기 · 원본 슬롯 유지';return;}
@@ -31771,7 +31798,7 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
       <label class="rpcm-pref-row"><span>자동 정리 사용<small>기준점 이후 생긴 자동 기억을 관리합니다. 기존·[추가]·고정·직접 편집 기억은 보호합니다.</small></span><input type="checkbox" data-ltm-auto-native ${n.enabled?'checked':''}></label><label class="rpcm-pref-row"><span>정리 결과 자동 반영<small>OFF면 정리 계획을 검토한 뒤 저장합니다.</small></span><input type="checkbox" data-ltm-auto-apply="native" ${n.autoApply?'checked':''}></label>
       <div class="rpcm-ltm-native-fields">${field('intervalTurns','실행 주기',1,'새 완료 대화가 이만큼 쌓이면 실행')}${field('readTurns','한 번에 읽기',1,'한 작업에 읽을 완료 대화 수')}${field('excludeRecentTurns','최근 제외',0,'아직 이어질 수 있는 끝 대화는 다음 작업으로')}${field('contextCards','참고 기억',0,'읽기 전용으로 참고할 최근 기억 수')}${field('midMergeTurns','중간 병합',0,'처리한 대화가 쌓이면 닫힌 최근 기억 정돈 · 0=OFF')}${field('maxSlots','전체 유지 상한',1,'보호 기억을 포함한 전체 카드 수')}${field('targetSlots','압축 후 목표',1,'상한 이하로 지정 · 보호 기억 때문에 불가하면 보류')}</div>
       <div class="rpcm-ltm-checkpoint"><div><strong>기존 기억 보존 기준</strong><span>${n.scopeReady?`${esc(new Date(n.scopeStartedAt).toLocaleString('ko-KR'))} · ${n.scopeBaselineIds.length}개 보존`:'처음 켜면 현재 기억과 대화를 기준점으로 저장합니다.'}</span><small>OFF/ON으로 기준은 유지됩니다. 다시 지정하면 현재 기억까지 보존합니다.</small></div><button type="button" class="rpcm-btn secondary" data-ltm-action="native-count-now">지금부터 관리</button></div>
-      <div class="rpcm-ltm-status-line"><span>새 슬롯 ${fresh.length}개 · 위시 기억 ${managed.length}개</span><small>처리한 대화 ${n.processedSinceMerge} / ${n.midMergeTurns||'OFF'}턴 · 중간 병합</small></div>${n.error?`<p class="rpcm-ltm-work-error">${esc(n.error)}</p>`:''}
+      <div class="rpcm-ltm-status-line"><span>새 슬롯 ${fresh.length}개 · 위시 기억 ${managed.length}개</span><small>처리한 대화 ${n.processedSinceMerge} / ${n.midMergeTurns||'OFF'}턴 · 중간 병합</small></div>${n.error?`<p class="rpcm-ltm-work-error">${esc(n.error)}</p>`:''}${n.failedOutput&&n.error?`<p><button type="button" class="rpcm-btn secondary" data-combo-ltm-failed>실패한 응답 보기</button></p>`:''}
       <div class="rpcm-ltm-run-feedback" role="status" aria-live="polite" data-ltm-native-run-status>${esc(n.error||n.status||'실행하면 새 기억과 보호 설정을 먼저 확인합니다.')}</div><footer><button type="button" class="rpcm-btn primary" data-ltm-action="run-native">지금 실행</button>${n.pendingApply?'<button type="button" class="rpcm-btn secondary" data-ltm-action="native-review">정리 계획 검토</button>':''}<button type="button" class="rpcm-btn secondary" data-ltm-show-managed>정리된 기억 보기 ${managed.length}</button></footer></div></details>
       `;
     const nav=section.querySelector('.rpcm-ltm-tabs');nav.insertAdjacentHTML('afterend',html);
@@ -32751,7 +32778,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
       downloadText(JSON.stringify(backup,null,2),'Wish_자료압축_적용전_'+Date.now()+'.json');
       candidate.compressionLastApplied={at:nowIso(),jobId:job.jobId,changes:prepared.rows.filter(row=>prepared.selected.includes(row.ref)).map(row=>({ref:row.ref,label:row.label,action:row.op.action,reason:row.op.reason}))};delete candidate.compressionJob;
       const receiptTasks=new Set(prepared.rows.filter(row=>prepared.selected.includes(row.ref)).map(row=>JSON.parse(row.ref)[0]).map(kind=>kind==='item'?'currentItems':['knowledge','relationship','speech'].includes(kind)?'personInfo':kind==='lore'?'lore':'timeline'));for(const task of receiptTasks)await stampVerifiedResult(candidate,task,'compression',{jobId:job.jobId});
-      await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);request.onsuccess=()=>{if(JSON.stringify(request.result)!==storedSnapshot||JSON.stringify(room)!==base){tx.abort();return;}candidate._rpcmRevision=Number(request.result?._rpcmRevision||0)+1;store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=resolve;tx.onabort=()=>reject(new Error('다른 저장과 충돌했습니다. 다시 비교해 주세요.'));tx.onerror=()=>reject(tx.error);});
+      await comboEnsureDb();await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);request.onsuccess=()=>{if(JSON.stringify(request.result)!==storedSnapshot||JSON.stringify(room)!==base){tx.abort();return;}candidate._rpcmRevision=Number(request.result?._rpcmRevision||0)+1;store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=resolve;tx.onabort=()=>reject(new Error('다른 저장과 충돌했습니다. 다시 비교해 주세요.'));tx.onerror=()=>reject(tx.error);});
       const persisted=await readManualStoredRoom(room);if(JSON.stringify(persisted)!==JSON.stringify(candidate))throw new Error('실제 저장 결과가 압축 검토본과 다릅니다. 적용 전 백업을 확인해 주세요.');
       const verified=await finalizeStoredResultReceipts(room,persisted,[...receiptTasks],'compression');
       rpcmReplaceRoomObject(room,verified);delete room.compressionJob;rpcmRememberRoomBaseline(room);invalidateAiMemoryHistory();updateSaveStatusUi('saved');semanticClearQueries(room);queueSemanticIndexRefresh(room,'compression');
@@ -35478,7 +35505,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
       candidate.updatedAt=nowIso();
       if(!noChange)await stampVerifiedResult(candidate,AI_MEMORY_AREAS[area].manual,'ai-memory',draft);
       const writeStartedAt=nowIso();
-      await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);let conflictReason='';request.onsuccess=()=>{try{assertPermission();}catch(error){conflictReason=error.message;tx.abort();return;}let persisted;try{persisted=wishLocalStorageRecord(request.result||null);}catch(error){conflictReason='저장본 복사 실패: '+error.message;tx.abort();return;}if(automatic&&(!aiMemoryPolicyMatches(persisted,area,draft)||!aiMemorySameDraft(aiMemoryConfig(persisted).areas[area].draft,draft)||aiMemoryConfig(persisted).areas[area].draft?.stale)){conflictReason='다른 탭에서 자동 반영 설정 또는 초안이 변경됐습니다.';tx.abort();return;}if(JSON.stringify(room)!==prepared.baseSnapshot){conflictReason='현재 화면 데이터가 검토 뒤 다시 바뀌었습니다.';traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}if(JSON.stringify(persisted)!==storedSnapshot){const base=JSON.parse(storedSnapshot),sameArea=aiMemoryComparableSnapshot(aiMemoryAreaSnapshot(persisted,area),area)===aiMemoryComparableSnapshot(aiMemoryAreaSnapshot(base,area),area);if(!sameArea){conflictReason='적용하려는 기억 영역이 다른 저장 작업에서 변경됐습니다.';traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}const conflicts=[],merged=rpcmThreeWayNode(true,base,true,candidate,true,persisted,'',conflicts).value;if(conflicts.length){conflictReason=`동시에 수정된 항목이 있습니다: ${conflicts.slice(0,4).join(', ')}`;traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}rpcmReplaceRoomObject(candidate,merged);traceRoomWrite(candidate,'ai-memory:'+area,'stale-rebased',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{},after:candidate});}candidate._rpcmRevision=Number(persisted?._rpcmRevision||0)+1;candidate.updatedAt=nowIso();store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=()=>{traceRoomWrite(candidate,'ai-memory:'+area,'committed',room._rpcmRevision,candidate._rpcmRevision,'',{startedAt:writeStartedAt,before:JSON.parse(storedSnapshot)||{}});resolve();};tx.onabort=()=>reject(new Error(conflictReason||'IndexedDB 저장 실패 · 어느 항목도 적용되지 않았습니다.'));tx.onerror=()=>reject(tx.error||new Error('저장 실패'));});
+      await comboEnsureDb();await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);let conflictReason='';request.onsuccess=()=>{try{assertPermission();}catch(error){conflictReason=error.message;tx.abort();return;}let persisted;try{persisted=wishLocalStorageRecord(request.result||null);}catch(error){conflictReason='저장본 복사 실패: '+error.message;tx.abort();return;}if(automatic&&(!aiMemoryPolicyMatches(persisted,area,draft)||!aiMemorySameDraft(aiMemoryConfig(persisted).areas[area].draft,draft)||aiMemoryConfig(persisted).areas[area].draft?.stale)){conflictReason='다른 탭에서 자동 반영 설정 또는 초안이 변경됐습니다.';tx.abort();return;}if(JSON.stringify(room)!==prepared.baseSnapshot){conflictReason='현재 화면 데이터가 검토 뒤 다시 바뀌었습니다.';traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}if(JSON.stringify(persisted)!==storedSnapshot){const base=JSON.parse(storedSnapshot),sameArea=aiMemoryComparableSnapshot(aiMemoryAreaSnapshot(persisted,area),area)===aiMemoryComparableSnapshot(aiMemoryAreaSnapshot(base,area),area);if(!sameArea){conflictReason='적용하려는 기억 영역이 다른 저장 작업에서 변경됐습니다.';traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}const conflicts=[],merged=rpcmThreeWayNode(true,base,true,candidate,true,persisted,'',conflicts).value;if(conflicts.length){conflictReason=`동시에 수정된 항목이 있습니다: ${conflicts.slice(0,4).join(', ')}`;traceRoomWrite(candidate,'ai-memory:'+area,'stale-rejected',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{}});tx.abort();return;}rpcmReplaceRoomObject(candidate,merged);traceRoomWrite(candidate,'ai-memory:'+area,'stale-rebased',room._rpcmRevision,persisted?._rpcmRevision,'',{startedAt:writeStartedAt,before:persisted||{},after:candidate});}candidate._rpcmRevision=Number(persisted?._rpcmRevision||0)+1;candidate.updatedAt=nowIso();store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=()=>{traceRoomWrite(candidate,'ai-memory:'+area,'committed',room._rpcmRevision,candidate._rpcmRevision,'',{startedAt:writeStartedAt,before:JSON.parse(storedSnapshot)||{}});resolve();};tx.onabort=()=>reject(new Error(conflictReason||'IndexedDB 저장 실패 · 어느 항목도 적용되지 않았습니다.'));tx.onerror=()=>reject(tx.error||new Error('저장 실패'));});
       const verifiedAi=await readManualStoredRoom(room);
       if(!verifiedAi||aiMemoryAreaSnapshot(verifiedAi,area)!==aiMemoryAreaSnapshot(candidate,area)||aiMemoryConfig(verifiedAi).areas[area].cursor!==draft.endKey)
         throw new Error('AI 결과 저장 후 IndexedDB 재확인에 실패했습니다. 적용 완료로 표시하지 않았습니다.');
@@ -35622,7 +35649,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
     candidate.aiMemoryAutomation.undo.splice(index,1);candidate.updatedAt=nowIso();
     await stampVerifiedResult(candidate,AI_MEMORY_AREAS[area].manual,'ai-memory-undo');
     const writeStartedAt=nowIso();
-    await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);request.onsuccess=()=>{if(JSON.stringify(request.result||null)!==JSON.stringify(stored)){traceRoomWrite(candidate,'ai-memory-undo:'+area,'stale-rejected',room._rpcmRevision,request.result?._rpcmRevision,'',{startedAt:writeStartedAt,before:request.result||{}});tx.abort();return;}candidate._rpcmRevision=Number(request.result?._rpcmRevision||0)+1;store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=()=>{traceRoomWrite(candidate,'ai-memory-undo:'+area,'committed',room._rpcmRevision,candidate._rpcmRevision,'',{startedAt:writeStartedAt,before:stored});resolve();};tx.onabort=()=>reject(new Error('저장본 변경 또는 IndexedDB 실패 · 되돌리지 않았습니다.'));});
+    await comboEnsureDb();await new Promise((resolve,reject)=>{const tx=state.db.transaction(APP.storeName,'readwrite'),store=tx.objectStore(APP.storeName),request=store.get(room.chatId);request.onsuccess=()=>{if(JSON.stringify(request.result||null)!==JSON.stringify(stored)){traceRoomWrite(candidate,'ai-memory-undo:'+area,'stale-rejected',room._rpcmRevision,request.result?._rpcmRevision,'',{startedAt:writeStartedAt,before:request.result||{}});tx.abort();return;}candidate._rpcmRevision=Number(request.result?._rpcmRevision||0)+1;store.put(candidate);};request.onerror=()=>tx.abort();tx.oncomplete=()=>{traceRoomWrite(candidate,'ai-memory-undo:'+area,'committed',room._rpcmRevision,candidate._rpcmRevision,'',{startedAt:writeStartedAt,before:stored});resolve();};tx.onabort=()=>reject(new Error('저장본 변경 또는 IndexedDB 실패 · 되돌리지 않았습니다.'));});
     const verifiedUndo=await readManualStoredRoom(room);
     if(!verifiedUndo||aiMemoryAreaSnapshot(verifiedUndo,area)!==aiMemoryAreaSnapshot(candidate,area))throw new Error('되돌린 결과를 IndexedDB에서 확인하지 못했습니다.');
     const finalizedUndo=await finalizeStoredResultReceipts(room,verifiedUndo,[AI_MEMORY_AREAS[area].manual],'ai-memory-undo:'+area);
@@ -38328,7 +38355,7 @@ reason은 각 항목에서 무엇을 줄이거나 합쳤는지와 그 이유를 
             }
           }
           const clonedRoom = cloneBackupRoomIntoCurrent(sourceRoom, room);
-          try { localStorage.removeItem(pendingBackupKey(clonedRoom.chatId)); } catch (_) {}
+          try { GM_deleteValue(pendingBackupKey(clonedRoom.chatId)); localStorage.removeItem(pendingBackupKey(clonedRoom.chatId)); } catch (_) {}
           await saveRestoredRoom(clonedRoom);
           state.currentRoom = clonedRoom;
           notify(`현재 방으로 RP Manager 전체 복사 완료 · ${backupRoomSummary(clonedRoom)}`, 'success', 5500);
@@ -40030,13 +40057,16 @@ A correction requires a supported contradiction, a materially relevant persisten
   }
 
   function reviewGateRows() {
-    try{return JSON.parse(localStorage.getItem('RPCM_response_review_gate_visible_v2:'+chatStateKey())||'{}');}catch(_){return {};}
+    // 후추코어: 응답검토 표시도 템퍼몽키 저장공간으로 옮깁니다(기존 localStorage 값은 읽은 뒤 지움).
+    const key='RPCM_response_review_gate_visible_v2:'+chatStateKey();
+    try{let raw=GM_getValue(key,null);if(!raw){raw=localStorage.getItem(key);if(raw){try{GM_setValue(key,raw);localStorage.removeItem(key);}catch(_){}}}return JSON.parse(raw||'{}');}catch(_){return {};}
   }
   function setReviewGate(msg,status) {
     if(!msg?.id)return;
     const rows=reviewGateRows();rows[String(msg.id)]={fingerprint:messageFingerprint(msg),status,at:Date.now()};
-    const recent=Object.entries(rows).sort((a,b)=>b[1].at-a[1].at).slice(0,300);
-    try{localStorage.setItem('RPCM_response_review_gate_visible_v2:'+chatStateKey(),JSON.stringify(Object.fromEntries(recent)));}catch(_){}
+    const recent=Object.entries(rows).sort((a,b)=>b[1].at-a[1].at).slice(0,120);
+    const key='RPCM_response_review_gate_visible_v2:'+chatStateKey(),value=JSON.stringify(Object.fromEntries(recent));
+    try{GM_setValue(key,value);try{localStorage.removeItem(key);}catch(_){}}catch(_){try{localStorage.setItem(key,value);}catch(__){}}
   }
   function canUseReviewTurn(id,text,isLast=false) {
     if(!settings.enabled||!enabledReviewTopics().length)return true;
