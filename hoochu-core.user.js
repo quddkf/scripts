@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.34
+// @version      0.17.30.35
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -5134,10 +5134,23 @@ USER 캐릭터의 다음 항목은 직접 RP, USER의 명시적 서술 또는 �
     if (!m) return null;
     return `[${m[1].trim()}${m[2] ? ` ${m[2].trim()}` : ''}]`;
   }
+  // [2021년 10월 14일~15일-키워드] 같은 범위 제목은 시작 날짜 블록으로 읽고, 끝 날짜는 키워드 앞에 남깁니다.
+  function comboRangeDateHeading(line) {
+    const src = String(line || '');
+    const m = src.match(/^([ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*\[[ \t]*(?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}[ \t]*년[ \t]*)?\d{1,2}[ \t]*월[ \t]*\d{1,2}[ \t]*일)[ \t]*(?:\([^)]*\)[ \t]*)?[~～〜][ \t]*((?:\d{1,6}[ \t]*년[ \t]*)?(?:\d{1,2}[ \t]*월[ \t]*)?\d{1,2}[ \t]*일(?:[ \t]*\([^)]*\))?)[ \t]*([\s\S]*)$/);
+    if (!m) return src;
+    const [, head, endDate, restRaw] = m;
+    const rest = restRaw.replace(/^[ \t]*[·\-–—|｜][ \t]*/, '');
+    const end = `~${endDate.replace(/\s+/g, ' ').trim()}`;
+    if (/^\]/.test(rest)) return `${head} - ${end}${rest}`;
+    const dot = rest.match(/^([^\-–—|｜\]]+?)[ \t]*[-–—|｜][ \t]*([\s\S]*)$/);
+    if (/^[^\-–—|｜\]]*·/.test(restRaw.replace(/^[ \t]*/, '')) && dot) return `${head} · ${dot[1].trim()} - ${end} ${dot[2]}`;
+    return `${head} - ${end} ${rest}`;
+  }
   function comboNormalizeDateHeadings(text) {
     const re = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?[ \t]*[\[❴{(]{0,2}[ \t]*(?:T\d+[ \t]*[｜|][ \t]*)?(?:([가-힣A-Za-z]{1,6})[ \t]*(?=\d{1,6}[ \t]*년))?(?:(\d{1,6})[ \t]*(?:년|[-./](?=\d{1,2}[-./]))[ \t]*)?(\d{1,2})[ \t]*[-./월][ \t]*(\d{1,2})[ \t]*일?([^\n]*?)[ \t]*[\]❵})]{0,2}[ \t]*(?:\*\*)?[ \t]*$/;
     return String(text || '').split('\n').map(rawLine => {
-      let line = comboHudDateHeading(rawLine) ?? comboStripHeadingWeekday(rawLine);
+      let line = comboHudDateHeading(rawLine) ?? comboStripHeadingWeekday(comboRangeDateHeading(rawLine));
       const bare = comboBareDateHeading(line); if (bare) line = bare;
       if (/^[ \t]*\[(?:[가-힣A-Za-z]{1,6}[ \t]*)?(?:\d{1,6}년[ \t]*)?\d{1,2}월[ \t]*\d{1,2}일/.test(line) && !/^[ \t]*\[\[/.test(line)) return line; // 이미 맞는 형식
       if (!/^[ \t]*(?:#|\*\*|\[|❴)/.test(line)) return line;
@@ -26669,7 +26682,7 @@ Existing REF must come from this packet. NEW REF are temporary, and a NEW_P pack
 
   function manualOutputContract(task, personOutputMode = 'full') {
     if (task === 'currentItems') return '현재상태.txt와 중요물품.txt에 대응하는 본문 두 개를 분리해 전체 출력합니다. 물품이 없으면 중요물품 본문은 빈 목록입니다.';
-    if (task === 'logSummary') return 'FULL_OUTPUT=NO. 신규·수정·정정 날짜의 완성된 [날짜-키워드] 블록만 출력합니다. 출력하지 않은 기존 날짜는 삭제 대상이 아닙니다.';
+    if (task === 'logSummary') return 'FULL_OUTPUT=NO. 신규·수정·정정 날짜의 완성된 [날짜-키워드] 블록만 출력합니다. 출력하지 않은 기존 날짜는 삭제 대상이 아닙니다. 블록 하나에는 날짜 하나만 쓴다. 자정을 넘기거나 여러 날에 걸친 일은 날짜별 블록으로 나누고, 제목에 14일~15일 같은 범위를 쓰지 않는다.';
     if (task === 'personInfo' && personOutputMode === 'delta') return 'PERSON_OUTPUT_MODE=DELTA. 이 출력 계약은 GUIDE의 전체 카드 재출력 규칙보다 우선합니다. [[WISH_PERSON_V1]] 표식 한 쌍 사이에 이번 RP로 실제 변경·추가·종료된 카드만 한 줄 JSONL로 출력합니다. 변경 없는 기존 카드는 출력하지 않으며 저장본에서 그대로 유지합니다. upsert는 해당 카드의 아직 유효한 사실과 조건을 빠뜨리지 않은 최신 전체 값입니다. 변경이 없으면 표식 한 쌍만 출력합니다. 기존 카드는 PERSON_CARD_INDEX의 id/type/person/target 조합을 그대로 사용합니다. 인물·상대·유형이 다른 카드의 ID를 재사용하거나 추측하지 않습니다. 신규 카드는 id를 생략하고 새 key를 사용합니다. 종료는 원문 근거가 있는 op=end만 허용합니다. 인지(knowledge) 카드는 정보 차이가 있을 때만 새로 만든다: 누군가 모르거나·숨기거나·의심하거나·잘못 알고 있는 사실, 또는 이후 장면에서 누가 아는지가 중요한 비밀·약속·규칙·신분·과거사. 두 사람이 같은 장면에서 직접 말하고 들은 일상 사실(수면·식사·일정·사소한 대화·일회성 행동)은 인지 카드로 만들지 않는다. relationship의 stance는 지금 시점의 감정·태도만 300자 이내로 쓴다. 기존 stance에 새 장면을 덧붙여 누적하지 않는다. 관계가 바뀐 경위는 trajectory에만 둔다.';
     if (task === 'personInfo') return '[[WISH_PERSON_V1]] 표식 한 쌍 사이에 현재 유효한 모든 카드를 한 줄 JSONL로 출력하고, 이번에 근거가 확인된 종료만 op=end로 넣습니다.';
     return '[TIMELINE] 안에 기존 REF와 신규 REF=NEW를 포함한 전체 카드 배열을 출력합니다. 잠금 카드는 바꾸지 않습니다.';
