@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.28
+// @version      0.17.30.29
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -5834,7 +5834,7 @@ try {
     let text = '';
     let usage = {};
     let finishReason = '';
-    const requestTimeoutMs = options.test ? 60000 : options.responseRefiner ? Math.max(35000,Math.min(180000,Number(options.reviewTimeoutMs)||180000)) : 0;
+    const requestTimeoutMs = options.test ? 60000 : options.responseRefiner ? Math.max(35000,Math.min(180000,Number(options.reviewTimeoutMs)||180000)) : Math.max(0,Number(options.longTimeoutMs)||0);
 
     if (provider === 'gemini') {
       if (!secret.trim()) throw new Error('Gemini API 키를 입력해 주세요.');
@@ -30555,7 +30555,8 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
   }
   async function longTermCall(room, guideKey, prompt, feature) {
     const ai = longTermAiSettings();
-    const result = await callAiSummaryProvider(ai.provider,ai.settings,ai.secret,longTermGuide(room,guideKey),prompt,16384,()=>{}, { room, feature, thinkingLevel:'medium' });
+    // 후추코어: 장기기억은 요청이 커서 응답 대기를 120초 → 5분으로 늘립니다.
+    const result = await callAiSummaryProvider(ai.provider,ai.settings,ai.secret,longTermGuide(room,guideKey),prompt,16384,()=>{}, { room, feature, thinkingLevel:'medium', longTimeoutMs:300000 });
     refreshAiRoomUsageUi(room);
     return result;
   }
@@ -30822,7 +30823,7 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
       if(!repaired)return await longTermNativeSource(room,true);
     }
     const settled=settledAutomaticTurns(all),end=Math.max(anchor+1,settled.length-n.excludeRecentTurns);
-    const available=settled.slice(anchor+1,end),turns=available.slice(0,n.readTurns);
+    const available=settled.slice(anchor+1,end),turns=available.slice(0,Math.min(Number(n.readTurns)||COMBO_LTM_TURNS_PER_RUN,COMBO_LTM_TURNS_PER_RUN));
     return {turns,pendingCount:Math.max(0,settled.length-anchor-1),availableCount:available.length,stamp:turns.length?{nativeScopeSource:true,roomId:String(room.chatId),chatId:String(apiChatIdOf(room)),scopeHash:longTermNativeScopeHash(room),anchorKey:key,anchorHash:hash,firstKey:String(turns[0].key),lastKey:String(turns.at(-1).key),sourceTurns:turns.map(t=>[String(t.key),String(t.text)]),memoHash:simpleHash(userCanonMemoBlock(room)),guideHash:longTermGuideHash(room,'native')}:null};
   }
   function longTermManagedSequence(room,inventory){
@@ -30839,6 +30840,16 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
     const chosen=all.slice(anchor+1,end+1);
     if(JSON.stringify(chosen.map(t=>[String(t.key),String(t.text)]))!==JSON.stringify(stamp.sourceTurns)||settledAutomaticTurns(all).length<=end)throw new Error('새 RP 원문이 변경되었거나 응답교정 확인 중입니다. 원본 기억을 유지합니다.');
     if(stamp.memoHash!==simpleHash(userCanonMemoBlock(room))||stamp.guideHash!==longTermGuideHash(room,'native'))throw new Error('기억 관리 지침 또는 사용자 메모가 바뀌었습니다.');
+  }
+  // 후추코어: 자동 장기기억은 한 번에 크랙 슬롯 8개·원문 10턴까지만 보내고 나머지는 다음 실행으로 넘깁니다.
+  const COMBO_LTM_TURNS_PER_RUN=10,COMBO_LTM_SLOTS_PER_RUN=8;
+  function comboLtmBatch(candidates){
+    const rows=candidates.map((item,index)=>({item,index,time:Date.parse(item?.createdAt||item?.created_at||item?.createdDate||'')}));
+    const dated=rows.every(row=>Number.isFinite(row.time));
+    // 날짜가 없으면 크랙 목록 순서(최신이 앞)를 기준으로 뒤쪽을 오래된 것으로 봅니다.
+    const oldest=dated?[...rows].sort((a,b)=>a.time-b.time||b.index-a.index):[...rows].reverse();
+    const keep=new Set(oldest.slice(0,COMBO_LTM_SLOTS_PER_RUN).map(row=>row.item));
+    return candidates.filter(item=>keep.has(item));
   }
   function longTermNativeCandidates(room,inventory) {
     const native=longTermState(room).nativeAuto;
@@ -31098,16 +31109,17 @@ RP 원문과 사용자 확정 메모를 사실 근거로 삼는다. Crack의 미
       if(!overCap&&!midMerge){const source=await longTermNativeSource(room);native.pendingTurns=source.pendingCount;
         if(!source.turns.length||(!force&&source.pendingCount<native.intervalTurns)){native.status=force?`실행 보류 · 확정된 새 대화가 없습니다 (최근 ${native.excludeRecentTurns}턴 제외 설정 확인)`:`다음 실행까지 ${Math.max(0,native.intervalTurns-source.pendingCount)}대화턴 · 확정 대화 ${source.availableCount}턴`;native.error='';await saveRoom(room);return;}}
 
-      native.status=`새·변경 native ${candidates.length}개 분석 중`;await saveRoom(room);
+      const batch=comboLtmBatch(candidates);
+      native.status=batch.length<candidates.length?`새·변경 native ${candidates.length}개 중 오래된 ${batch.length}개 분석 중`:`새·변경 native ${candidates.length}개 분석 중`;await saveRoom(room);
       // A first-stage draft owns fresh containers until its RP result is saved.
       if(longTermManualWaiting(room)||longTermState(room).firstStage.autoDraft||longTermState(room).firstStage.pendingApply){native.status='1차 결과 저장 대기 · 원본 슬롯 유지';return;}
-      const plan=await longTermPlanNative(room,inventory,candidates);
+      const plan=await longTermPlanNative(room,inventory,batch);
       if(plan?.decision==='WAIT_FOR_SLOT'){native.status=plan.status;native.error='';await saveRoom(room);return;}
       if(plan?.decision==='WAIT'){
         if(plan.maintenance)native.processedSinceMerge=0;
         const fresh=await longTermFetch(room);
         if(longTermInventoryHash(fresh)!==longTermInventoryHash(inventory))throw new Error('AI 판단 중 Crack 장기기억 목록이 변경됐습니다.');
-        for(const item of candidates)native.nativeHashes[longTermId(item)]=longTermFingerprint(item);
+        for(const item of batch)native.nativeHashes[longTermId(item)]=longTermFingerprint(item);
         native.lastInventoryHash=longTermInventoryHash(fresh);native.status='유지 · 변경 없음';native.lastSuccessAt=nowIso();native.lastUsage=plan.usage;await saveRoom(room);return;
       }
       if(!plan) return;
