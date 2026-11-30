@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.32
+// @version      0.17.30.33
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -9928,6 +9928,43 @@ ${dialogueText}`;
     try{let bytes=0;for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);bytes+=comboTextBytes(key)+comboTextBytes(localStorage.getItem(key));}rows.push({kind:'로컬 저장소',name:'localStorage',own:false,bytes,detail:`${localStorage.length}개 항목`});}catch(_){}
     return rows.sort((a,b)=>b.bytes-a.bytes);
   }
+  // 후추코어: localStorage(사이트당 약 5MB) 내역과 후추코어 항목 정리.
+  function comboLsOwner(key){
+    if(/^(?:RPCM|rpcm|WISH_RP|wish-rp|wish_rp|wishrp|wish-firebase)/i.test(key))return '후추코어·위시';
+    if(/lore|erie|eri[-_]|injector/i.test(key))return '로어 인젝터';
+    if(/^crack_ext/i.test(key))return '다른 확장';
+    if(/^firebase|^fb_|^_grecaptcha|recaptcha/i.test(key))return 'Firebase';
+    return '크랙·기타';
+  }
+  function comboLsGroup(key){return key.replace(/:.*$/,':*').replace(/([_-])(?:[0-9a-f]{8,}|\d{4,})[\w-]*$/i,'$1*');}
+  function comboLsBreakdown(){
+    const groups=new Map();let total=0,count=0;
+    for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(key==null)continue;const value=localStorage.getItem(key)||'';const bytes=(key.length+value.length)*2;total+=bytes;count++;
+      const name=comboLsGroup(key),row=groups.get(name)||{name,owner:comboLsOwner(key),count:0,bytes:0};row.count++;row.bytes+=bytes;groups.set(name,row);}
+    return {total,count,groups:[...groups.values()].sort((a,b)=>b.bytes-a.bytes)};
+  }
+  async function comboEnsureDb(){
+    try{if(state.db){state.db.transaction(APP.storeName,'readonly');return state.db;}}catch(_){}
+    try{state.db?.close?.();}catch(_){}
+    state.db=await openDb();return state.db;
+  }
+  async function comboLsCleanupPlan(){
+    await comboEnsureDb();
+    const rooms=await getAllRooms(),ids=new Set(rooms.map(room=>String(room.chatId))),pending=new Set(rooms.filter(room=>room.pending).map(room=>String(room.chatId)));
+    let currentIds=new Set();try{currentIds=new Set([String(state.currentRoom?.chatId||''),String(state.currentRoom?apiChatIdOf(state.currentRoom):'')].filter(Boolean));}catch(_){}
+    const currentGate='RPCM_response_review_gate_visible_v2:'+chatStateKey(),currentProcessed='wish-rp-core-response-refiner-processed:'+chatStateKey(),now=Date.now();
+    const keys=[];
+    for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(key==null)continue;let reason='';
+      if(key==='RPCM_issue_log_v1'||key==='RPCM_room_write_trace_v1')reason='진단 기록';
+      else if(key.startsWith('RPCM_response_review_gate_visible_v2:')&&key!==currentGate)reason='다른 대화의 응답검토 표시';
+      else if(key.startsWith('wish-rp-core-response-refiner-processed:')&&key!==currentProcessed)reason='다른 대화의 응답교정 처리 기록';
+      else if(key.startsWith('RPCM_new_items_v1:')&&!ids.has(key.slice(18)))reason='없는 방의 새 항목 표시';
+      else if(key.startsWith('rpcm-person-selected:')&&!ids.has(key.slice(21)))reason='없는 방의 인물 선택';
+      else if(key.startsWith('RPCM_pending_backup_')&&!pending.has(key.slice(20))&&!currentIds.has(key.slice(20)))reason='주입 중이 아닌 방의 임시 백업';
+      else if(key.startsWith('rpcm_long_term_lock_v1:')){try{if(Number(JSON.parse(localStorage.getItem(key)||'{}').expiresAt)<now)reason='끝난 장기기억 작업 잠금';}catch(_){reason='끝난 장기기억 작업 잠금';}}
+      if(reason)keys.push({key,reason,bytes:(key.length+(localStorage.getItem(key)||'').length)*2});}
+    return keys;
+  }
   async function comboOpenRoomManager(){
     comboCleanupStyle();
     document.getElementById('rpcm-combo-rooms-backdrop')?.remove();
@@ -9943,13 +9980,18 @@ ${dialogueText}`;
       try{
         const rows=await comboStorageBreakdown(),estimate=await navigator.storage?.estimate?.().catch(()=>null);
         const measured=rows.reduce((sum,row)=>sum+row.bytes,0);
-        body.insertAdjacentHTML('afterbegin',`<div class="rpcm-combo-breakdown"><h3>사이트 저장소 내역</h3><p class="m3-muted">브라우저가 알려준 전체 사용량 ${estimate?.usage?comboBytes(estimate.usage):'알 수 없음'} · 아래에서 직접 잰 합계 ≈${comboBytes(measured)}${estimate?.usage&&estimate.usage>measured*3?'<br>직접 잰 합계보다 전체 사용량이 훨씬 크면, 외부 캐시 계산이나 Safari 데이터베이스 파일이 줄지 않고 남은 공간일 가능성이 큽니다.':''}</p>${rows.map(row=>`<div class="rpcm-combo-cleanup-row"><span><b>${esc(row.name)}</b> <small>${esc(row.kind)}${row.own?' · 후추코어':''}</small><br><small>≈${comboBytes(row.bytes)}${row.detail?` · ${esc(row.detail)}`:''}</small></span></div>`).join('')||'<p>확인할 수 있는 저장소가 없습니다.</p>'}<p class="m3-muted">크기는 일부를 표본으로 잰 추정치입니다. 후추코어 것이 아닌 항목은 여기서 지우지 않습니다.</p></div>`);
+        const ls=comboLsBreakdown(),plan=await comboLsCleanupPlan().catch(()=>[]),planBytes=plan.reduce((sum,row)=>sum+row.bytes,0);
+        body.querySelectorAll('.rpcm-combo-breakdown').forEach(node=>node.remove());
+        body.insertAdjacentHTML('afterbegin',`<div class="rpcm-combo-breakdown"><h3>localStorage <small>(사이트당 약 5MB · Safari 기준 크기)</small></h3><p class="m3-muted">${ls.count}개 항목 · 약 ${comboBytes(ls.total)}${ls.total>4*1048576?' · <b>거의 가득 참</b>':''}</p>${ls.groups.slice(0,12).map(row=>`<div class="rpcm-combo-cleanup-row"><span><b>${esc(row.name)}</b> <small>${esc(row.owner)}</small><br><small>${row.count}개 · ${comboBytes(row.bytes)}</small></span></div>`).join('')}${plan.length?`<p><button type="button" class="rpcm-btn primary" data-ls-clean>후추코어 불필요 항목 정리 (${plan.length}개 · ${comboBytes(planBytes)})</button></p><p class="m3-muted">정리 대상: ${esc([...new Set(plan.map(row=>row.reason))].join(', '))}. 설정·지침·API 연결은 지우지 않습니다.</p>`:'<p class="m3-muted">정리할 후추코어 항목이 없습니다.</p>'}</div>`);
+        body.querySelector('[data-ls-clean]')?.addEventListener('click',async()=>{const fresh=await comboLsCleanupPlan();for(const row of fresh){try{localStorage.removeItem(row.key);}catch(_){}}notify(`localStorage 후추코어 항목 ${fresh.length}개 정리 · ${comboBytes(fresh.reduce((a,r)=>a+r.bytes,0))} 확보`,'success',6000);button.click();});
+        body.querySelector('.rpcm-combo-breakdown').insertAdjacentHTML('afterend',`<div class="rpcm-combo-breakdown"><h3>사이트 저장소 내역</h3><p class="m3-muted">브라우저가 알려준 전체 사용량 ${estimate?.usage?comboBytes(estimate.usage):'알 수 없음'} · 아래에서 직접 잰 합계 ≈${comboBytes(measured)}${estimate?.usage&&estimate.usage>measured*3?'<br>직접 잰 합계보다 전체 사용량이 훨씬 크면, 외부 캐시 계산이나 Safari 데이터베이스 파일이 줄지 않고 남은 공간일 가능성이 큽니다.':''}</p>${rows.map(row=>`<div class="rpcm-combo-cleanup-row"><span><b>${esc(row.name)}</b> <small>${esc(row.kind)}${row.own?' · 후추코어':''}</small><br><small>≈${comboBytes(row.bytes)}${row.detail?` · ${esc(row.detail)}`:''}</small></span></div>`).join('')||'<p>확인할 수 있는 저장소가 없습니다.</p>'}<p class="m3-muted">크기는 일부를 표본으로 잰 추정치입니다. 후추코어 것이 아닌 항목은 여기서 지우지 않습니다.</p></div>`);
         body.scrollTop=0;
       }catch(error){notify(`저장소 내역 확인 실패: ${error.message}`,'error',6500);}
       finally{button.disabled=false;button.textContent='사이트 저장소 내역';}
     };
     const render=async()=>{
       await flushRescueCopies().catch(()=>{});
+      await comboEnsureDb();
       rooms=await getAllRooms();
       const index=await comboRescueIndex(),estimate=await navigator.storage?.estimate?.().catch(()=>null);
       const rows=await Promise.all(rooms.map(async room=>{const id=String(room.chatId);return {room,id,label:String(room.label||room.title||room.name||id),site:comboTextBytes(JSON.stringify(room)),rescue:await comboRescueSizes('room',id),updated:String(room.updatedAt||''),top:comboRoomTopFields(room)};}));
