@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         🪽후추코어
 // @namespace    local.rp.context.manager
-// @version      0.17.30.36
+// @version      0.17.30.37
 // @description  [후추코어 · 위시 RP Manager 0.17.30 기반 콤보] 장기 RP용 현재상태·날짜로그·연속성 타임라인·캐릭터 설정을 관리하고, 검수형 AI 생성과 필요한 컨텍스트 자동 주입을 지원합니다.
 // @author       User
 // @license      All Rights Reserved
@@ -18471,6 +18471,14 @@ ${dialogueText}`;
     return fitItemsToCarrierLimits(room, originalText, activePendingItems(pending));
   }
 
+  // 후추코어: 크랙 오류 답변(생성 지연 등)이나 빈 답변은 실패한 답변으로 보고, 기억을 그쪽으로 옮기지 않습니다.
+  const COMBO_FAILED_REPLY=/AI 답변 생성이 지연|크래커는 차감되지 않|답변을 생성하지 못했|요청을 완료하지 못했|일시적인 오류가 발생/;
+  function comboIsFailedAssistant(message){
+    if(!message)return false;
+    const raw=String(messageTextOf(message)||'');
+    const stripped=stripOurContextBlock(raw),clean=String(stripped?.found?stripped.text:raw).trim();
+    return !clean||(clean.length<400&&COMBO_FAILED_REPLY.test(clean));
+  }
   async function settleCarrierBeforeReroll(room, maxWaitMs = 9000) {
     const deadline = Date.now() + Math.max(2000, Number(maxWaitMs) || 9000);
     let lastError = null;
@@ -18480,6 +18488,12 @@ ${dialogueText}`;
         await sleep(250);
         continue;
       }
+      // 최신 답변이 실패 답변이고 기억은 그보다 앞 답변에 있으면, 이미 안전한 위치이므로 바로 리롤합니다.
+      try {
+        const head = await fetchRecentMessages(apiChatIdOf(room), 12);
+        const headAssistant = head.find(message => messageRoleOf(message) === 'assistant');
+        if (headAssistant && String(messageIdOf(headAssistant) || '') !== String(room.pending?.messageId || '') && comboIsFailedAssistant(headAssistant)) return { active:false, failedLatest:true };
+      } catch (_) {}
       if (room.pending.reroll) {
         try { await checkPendingRoom(room); }
         catch (error) { lastError = error; }
@@ -18645,6 +18659,11 @@ ${dialogueText}`;
       }
       const room = state.currentRoom;
       if (!room?.pending) return;
+      if (state.comboRerollBypassUntil && Date.now() < state.comboRerollBypassUntil) {
+        state.comboRerollBypassUntil = 0;
+        notify('기억 이동 없이 그대로 리롤합니다 · 이번 답변은 주입 기억 없이 생성될 수 있습니다.', 'warn', 5000);
+        return;
+      }
 
       event.preventDefault();
       event.stopPropagation();
@@ -18669,7 +18688,8 @@ ${dialogueText}`;
           replay = prepared;
         } catch (e) {
           console.warn('[RP매니저] reroll bridge preparation failed:', e);
-          notify(`리롤을 잠시 멈췄습니다 · 주입문 없이 재생성하지 않도록 보호했습니다. 다시 눌러 주세요: ${e.message}`, 'warn', 7000);
+          state.comboRerollBypassUntil = Date.now() + 10000;
+          notify(`리롤을 잠시 멈췄습니다: ${e.message} · 10초 안에 한 번 더 누르면 기억 이동 없이 그대로 리롤합니다.`, 'warn', 9000);
         } finally {
           state.rerollPreparing = false;
           if (replay) replayRerollControl(control);
@@ -20579,6 +20599,14 @@ ${dialogueText}`;
     const newId = messageIdOf(latestAssistant);
     if (!newId || newId === p.messageId) return;
     await sleep(APP.reanchorDelayMs);
+    // 실패한 답변으로는 기억을 옮기지 않고(옮기면 원래 위치의 기억까지 지워짐), 다음 정상 답변을 기다립니다.
+    try {
+      const probe = await fetchMessage(apiChatIdOf(room), newId) || latestAssistant;
+      if (comboIsFailedAssistant(probe)) {
+        if (p.comboFailedAssistantId !== String(newId)) { p.comboFailedAssistantId = String(newId); console.info('[후추코어] 실패한 AI 답변이라 기억 이동을 보류합니다.', newId); }
+        return;
+      }
+    } catch (_) {}
 
     // 이전 carrier 원문 복원
     await restoreCarrierOnly(room, p);
